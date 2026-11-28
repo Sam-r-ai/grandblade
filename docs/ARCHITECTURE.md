@@ -19,6 +19,10 @@ change this file in the same commit and say why in `PROGRESS.md`.
 | D9 | With the light on, every control sits on a light pill (white, ~85% opacity) with dark icons and text, instead of bare dark icons. | The M0 screenshot showed bare dark icons straddling the ring and the preview edge; a pill reads on both, at every ring size. Still "dark icons for contrast" as the plan asks. |
 | D10 | Confirmations (undo, discard draft) are in-view cards, not system alerts. | SwiftUI alert buttons do not reliably carry accessibility identifiers; UI tests need them. |
 | D11 | The `RecordController` is created once at app level, not in `CameraScreen.init`. | A SwiftUI view's `init` can run many times; each run built a throwaway engine and project folder. |
+| D12 | With the ring on, the preview hole keeps the recording's 9:16 shape (side inset as the plan says, height from the aspect, centered). | The ring changes the hole's proportions; an aspect-filled odd-shaped hole showed far less than the file records. Creators need exact framing. |
+| D13 | Free space is re-checked every 5 s while recording; under 500 MB the take is stopped and kept (`RecorderMachine.storageChecked`). | The plan blocks recording under 500 MB; checking only at the start let a long take fill the phone. |
+| D14 | Only `.background` (plus capture-session interruptions) ends a take; `.inactive` (Control Center, banners, app-switcher peek) only restores brightness. | The plan lists call, lock and background. The session keeps running while inactive, so stopping there lost takes for nothing. |
+| D15 | HDR video is switched off on the device (`automaticallyAdjustsVideoHDREnabled = false`, `isVideoHDREnabled = false`); `movieFragmentInterval` is 2 s; finishing a segment runs inside a background task. | SDR output as the plan requires; a force-quit loses at most ~2 s of a take; a lock mid-take still finalizes the file. |
 
 ## Module boundary
 
@@ -156,6 +160,7 @@ public struct RecorderMachine: Equatable, Sendable {
     public mutating func captureFinished(fileName: String, durationMs: Int) -> [RecorderEffect]
     public mutating func captureFailed(fileName: String) -> [RecorderEffect]
     public mutating func interrupted() -> [RecorderEffect]
+    public mutating func storageChecked(freeBytes: Int64) -> [RecorderEffect]   // D13
     public mutating func undoLast() -> [RecorderEffect]
     public mutating func discardAll() -> [RecorderEffect]
     public mutating func flip() -> [RecorderEffect]
@@ -190,6 +195,8 @@ Transition rules (tests must cover every line):
   pending, phase -> `.paused`/`.idle`. Otherwise `[]`.
 - `interrupted()`: `.countdown` -> cancelled as above, `[]`; `.recording` -> `.stopping`,
   `[.stopCapture]`; otherwise `[]`.
+- `storageChecked(freeBytes)` in `.recording` with `StoragePolicy.status == .blocked` ->
+  `.stopping`, `[.refuseLowStorage(freeBytes), .stopCapture]`. Any other case -> `[]`.
 - `undoLast()` only when `canUndo`: removes the last segment ->
   `[.removeSegment(id), .deleteFile(name)]`, phase -> `.paused`/`.idle`.
 - `discardAll()` in `.idle`/`.paused`/`.review`: for each segment, in order,
@@ -255,7 +262,10 @@ public enum LightGeometry {
     public static let screenBrightnessWhileOn: Double = 1.0
     /// clamp(inset, ringInsetRange) * screenWidth
     public static func ringThickness(screenWidth: Double, inset: Double) -> Double
-    /// The preview frame inside the ring: inset by ringThickness on all four sides.
+    /// The preview frame inside the ring, keeping the recording's 9:16 shape (D12):
+    /// t = ringThickness; width = screenWidth - 2t; height = width * 16 / 9;
+    /// if height > screenHeight - 2t: height = screenHeight - 2t, width = height * 9 / 16;
+    /// centered on the screen; width and height floored at 0.
     public static func previewFrame(screenWidth: Double, screenHeight: Double, inset: Double) -> Rect
     /// max(12, min(40, ringThickness))
     public static func cornerRadius(screenWidth: Double, inset: Double) -> Double
