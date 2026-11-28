@@ -61,8 +61,8 @@ final class CameraFlowUITests: XCTestCase {
         waitForValue("recording", of: record, timeout: 30)
         Thread.sleep(forTimeInterval: 1.2)
         record.tap()
+        // The count only advances once the machine is back at rest, which implies "idle".
         waitForValue(String(expectedCount), of: element("camera.segmentCount"), timeout: 20)
-        waitForValue("idle", of: record, timeout: 10)
     }
 
     func testRecordOneClipAndToggleLight() throws {
@@ -85,7 +85,7 @@ final class CameraFlowUITests: XCTestCase {
         let count = element("camera.segmentCount")
         XCTAssertTrue(count.waitForExistence(timeout: 10))
         waitForValue("1", of: count, timeout: 10)
-        waitForValue("idle", of: record, timeout: 10)
+        XCTAssertEqual(record.value as? String, "idle")
         snap("03-clip-saved")
 
         let light = app.buttons["camera.light"]
@@ -119,6 +119,14 @@ final class CameraFlowUITests: XCTestCase {
         XCTAssertTrue(confirm.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["undo.cancel"].exists)
         snap("11-undo-card")
+
+        // Cancel leaves everything as it was.
+        app.buttons["undo.cancel"].tap()
+        waitForGone(confirm, timeout: 10)
+        XCTAssertEqual(element("camera.segmentCount").value as? String, "3")
+
+        undo.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
         confirm.tap()
         waitForValue("2", of: element("camera.segmentCount"), timeout: 10)
         snap("12-after-undo")
@@ -127,7 +135,11 @@ final class CameraFlowUITests: XCTestCase {
         let count = element("camera.segmentCount")
         XCTAssertTrue(count.waitForExistence(timeout: 30))
         waitForValue("2", of: count, timeout: 20)
-        XCTAssertTrue(element("camera.segmentBar").waitForExistence(timeout: 10))
+        let bar = element("camera.segmentBar")
+        XCTAssertTrue(bar.waitForExistence(timeout: 10))
+        let barValue = bar.value as? String ?? ""
+        XCTAssertTrue(barValue.hasPrefix("2 segments"), "segment bar said: \(barValue)")
+        XCTAssertFalse(barValue.hasSuffix("0:00"), "resumed clips should have a real duration: \(barValue)")
         snap("13-resumed")
     }
 
@@ -148,6 +160,7 @@ final class CameraFlowUITests: XCTestCase {
         let record = app.buttons["camera.record"]
         record.tap()
         XCTAssertTrue(element("camera.countdown").waitForExistence(timeout: 5))
+        XCTAssertEqual(record.value as? String, "idle", "nothing records during the countdown")
         snap("20-countdown")
 
         waitForValue("recording", of: record, timeout: 8)
@@ -173,7 +186,6 @@ final class CameraFlowUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.0)
         record.tap()
         waitForValue("1", of: element("camera.segmentCount"), timeout: 30)
-        waitForValue("idle", of: record, timeout: 10)
         waitForEnabled(flip, true, timeout: 10)
 
         flip.tap()
@@ -184,6 +196,19 @@ final class CameraFlowUITests: XCTestCase {
         waitForEnabled(flip, true, timeout: 10)
         flip.tap()
         waitForValue("front", of: flip, timeout: 10)
+    }
+
+    func testZoomButtonCycles() throws {
+        launchFresh()
+        XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
+
+        let zoom = app.buttons["camera.zoom"]
+        XCTAssertTrue(zoom.waitForExistence(timeout: 15))
+        XCTAssertEqual(zoom.value as? String, "1x")
+        zoom.tap()
+        waitForValue("2x", of: zoom, timeout: 5)
+        zoom.tap()
+        waitForValue("1x", of: zoom, timeout: 5)
     }
 
     func testLightPanelAndRememberedSettings() throws {
@@ -221,16 +246,33 @@ final class CameraFlowUITests: XCTestCase {
         relaunchKeepingState()
         XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
         XCTAssertTrue(element("camera.ring").waitForExistence(timeout: 20))
+
+        // The ring size is remembered too: open the panel and read the slider.
+        let lightAgain = element("camera.light")
+        XCTAssertTrue(lightAgain.waitForExistence(timeout: 10))
+        lightAgain.press(forDuration: 1.0)
+        XCTAssertTrue(element("light.panel").waitForExistence(timeout: 10))
+        let ringSizeAgain = app.sliders["light.ringSize"]
+        XCTAssertTrue(ringSizeAgain.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(ringSizeAgain.normalizedSliderPosition, 0.75,
+                             "the high ring size should be remembered")
+
+        // Tapping above the panel closes it.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        waitForGone(element("light.panel"), timeout: 10)
     }
 
     func testDiscardDraft() throws {
         launchFresh()
         XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
 
+        let close = app.buttons["camera.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 15))
+        XCTAssertFalse(close.isEnabled, "nothing to discard yet")
+
         recordSegment(expectedCount: 1)
 
-        let close = app.buttons["camera.close"]
-        XCTAssertTrue(close.waitForExistence(timeout: 10))
+        waitForEnabled(close, true, timeout: 10)
         close.tap()
         let confirm = app.buttons["discard.confirm"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 10))
