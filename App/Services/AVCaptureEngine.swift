@@ -23,6 +23,8 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
     private var audioInput: AVCaptureDeviceInput?
     private var device: AVCaptureDevice?
     private var levelTimer: DispatchSourceTimer?
+    /// Queue-confined: whether the owner wants the session running (for media-services resets).
+    private var shouldRun = false
 
     private struct State {
         var configured = false
@@ -34,6 +36,10 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
         var biasMax: Double = 2
         var hasTorch = false
         var recordStart = Date()
+        /// The file the engine has been asked to record and has not yet heard back about.
+        var recordingURL: URL?
+        /// Bumped by unlock, configure/flip and every new lock; a delayed lock aborts if it changed.
+        var lockGeneration = 0
     }
     private let lock = NSLock()
     private var state = State()
@@ -111,6 +117,7 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
             throw CaptureError.configurationFailed(error.localizedDescription)
         }
 
+        bumpLockGeneration()
         session.beginConfiguration()
         if session.canSetSessionPreset(.hd1920x1080) {
             session.sessionPreset = .hd1920x1080
@@ -119,11 +126,17 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
         }
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
-        if let old = videoInput {
+        let oldVideoInput = videoInput
+        if let old = oldVideoInput {
             session.removeInput(old)
             videoInput = nil
         }
         guard session.canAddInput(newVideoInput) else {
+            // Never leave the session without a video input: put the old one back.
+            if let old = oldVideoInput, session.canAddInput(old) {
+                session.addInput(old)
+                videoInput = old
+            }
             session.commitConfiguration()
             throw CaptureError.configurationFailed("Cannot add the camera input")
         }
@@ -143,6 +156,8 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
                 session.commitConfiguration()
                 throw CaptureError.configurationFailed("Cannot add the movie output")
             }
+            // D15: a force-quit or crash loses at most ~2 s of a take.
+            movieOutput.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
             session.addOutput(movieOutput)
         }
         session.commitConfiguration()
@@ -182,8 +197,13 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
             return
         }
         defer { dev.unlockForConfiguration() }
-        if dev.activeFormat.supportedColorSpaces.contains(.sRGB) {
+        if dev.activeFormat.supportedColorSpaces.contains(.sRGB), dev.activeColorSpace != .sRGB {
             dev.activeColorSpace = .sRGB
+        }
+        // D15: SDR output. The automatic flag must be turned off first or setting the other raises.
+        if dev.activeFormat.isVideoHDRSupported {
+            dev.automaticallyAdjustsVideoHDREnabled = false
+            dev.isVideoHDREnabled = false
         }
         let supports30 = dev.activeFormat.videoSupportedFrameRateRanges.contains { range in
             range.minFrameRate <= 30 && range.maxFrameRate >= 30
@@ -201,6 +221,7 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
 
     func start() {
         queue.async {
+            self.shouldRun = true
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -210,6 +231,7 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
 
     func stop() {
         queue.async {
+            self.shouldRun = false
             self.levelTimer?.cancel()
             self.levelTimer = nil
             if self.session.isRunning {
@@ -249,10 +271,14 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
         write { s in
             s.isRecording = true
             s.recordStart = Date()
+            s.recordingURL = url
         }
         queue.async {
             guard self.session.isRunning, self.movieOutput.connection(with: .video)?.isActive == true else {
-                self.write { $0.isRecording = false }
+                self.write { s in
+                    s.isRecording = false
+                    s.recordingURL = nil
+                }
                 self.events.yield(.segmentFailed(url: url, message: "The camera is not running"))
                 return
             }
@@ -260,10 +286,24 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
         }
     }
 
+    /// A stop is never dropped: it is not gated on `movieOutput.isRecording` (which can lag a
+    /// just-started recording). If no result arrives, ask again, then give up with a failure
+    /// event so the state machine leaves `.stopping`.
     func stopRecording() {
         queue.async {
-            if self.movieOutput.isRecording {
+            guard let url = self.read({ $0.recordingURL }) else { return }
+            self.movieOutput.stopRecording()
+            self.queue.asyncAfter(deadline: .now() + 3) {
+                guard self.read({ $0.recordingURL }) == url else { return }
                 self.movieOutput.stopRecording()
+                self.queue.asyncAfter(deadline: .now() + 3) {
+                    guard self.read({ $0.recordingURL }) == url else { return }
+                    self.write { s in
+                        s.isRecording = false
+                        s.recordingURL = nil
+                    }
+                    self.events.yield(.segmentFailed(url: url, message: "The recording did not stop"))
+                }
             }
         }
     }
@@ -277,7 +317,10 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
             success = true
         }
         let started = read { $0.recordStart }
-        write { $0.isRecording = false }
+        write { s in
+            s.isRecording = false
+            if s.recordingURL == outputFileURL { s.recordingURL = nil }
+        }
         if success {
             var seconds = output.recordedDuration.seconds
             if !seconds.isFinite || seconds <= 0 {
@@ -304,6 +347,21 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
     @objc private func sessionRuntimeError(_ note: Notification) {
         let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
         events.yield(.runtimeError(error?.localizedDescription ?? "Camera error"))
+        if let error, error.code == AVError.Code.mediaServicesWereReset.rawValue {
+            queue.async {
+                if self.shouldRun && !self.session.isRunning {
+                    self.session.startRunning()
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func bumpLockGeneration() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        state.lockGeneration += 1
+        return state.lockGeneration
     }
 
     // MARK: Device controls
@@ -343,6 +401,7 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
     func lockFocusExposure(atDevicePoint point: CGPoint) {
         queue.async {
             guard let dev = self.device else { return }
+            let generation = self.bumpLockGeneration()
             do {
                 try dev.lockForConfiguration()
             } catch {
@@ -361,27 +420,37 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
                 dev.exposureMode = .autoExpose
             }
             dev.unlockForConfiguration()
+            self.lockWhenSettled(generation: generation, deadline: Date().addingTimeInterval(1.5))
+        }
+    }
 
-            self.queue.asyncAfter(deadline: .now() + 0.6) {
-                guard let dev2 = self.device else { return }
-                do {
-                    try dev2.lockForConfiguration()
-                } catch {
-                    return
-                }
-                if dev2.isFocusModeSupported(.locked) {
-                    dev2.focusMode = .locked
-                }
-                if dev2.isExposureModeSupported(.locked) {
-                    dev2.exposureMode = .locked
-                }
-                dev2.unlockForConfiguration()
+    /// Polls every 0.1 s (on the session queue) until focus and exposure stop adjusting, capped
+    /// by `deadline`, then locks. Aborts if the lock generation changed meanwhile.
+    private func lockWhenSettled(generation: Int, deadline: Date) {
+        queue.asyncAfter(deadline: .now() + 0.1) {
+            guard self.read({ $0.lockGeneration }) == generation, let dev = self.device else { return }
+            if (dev.isAdjustingFocus || dev.isAdjustingExposure) && Date() < deadline {
+                self.lockWhenSettled(generation: generation, deadline: deadline)
+                return
             }
+            do {
+                try dev.lockForConfiguration()
+            } catch {
+                return
+            }
+            if dev.isFocusModeSupported(.locked) {
+                dev.focusMode = .locked
+            }
+            if dev.isExposureModeSupported(.locked) {
+                dev.exposureMode = .locked
+            }
+            dev.unlockForConfiguration()
         }
     }
 
     func unlockFocusExposure() {
         queue.async {
+            self.bumpLockGeneration()
             guard let dev = self.device else { return }
             do {
                 try dev.lockForConfiguration()
