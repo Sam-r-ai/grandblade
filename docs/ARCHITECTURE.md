@@ -16,6 +16,9 @@ change this file in the same commit and say why in `PROGRESS.md`.
 | D6 | Bundle ID `com.grandblademedia.grandblade`, display name "Grand Blade". | Matches grandblademedia.com. It can change freely until the App Store Connect record exists. |
 | D7 | Signing for TestFlight is manual (distribution `.p12` + App Store profile in GitHub secrets), made from Windows with the App Store Connect API by `scripts/signing/setup-signing.mjs`. | No Mac, no portal clicking beyond creating the API key; the known no-Mac flow from the plan. |
 | D8 | Minimum iOS 17; capture rotation uses `videoRotationAngle` (iOS 17 API), fixed at 90 degrees (portrait). | Portrait 9:16 only in V1. |
+| D9 | With the light on, every control sits on a light pill (white, ~85% opacity) with dark icons and text, instead of bare dark icons. | The M0 screenshot showed bare dark icons straddling the ring and the preview edge; a pill reads on both, at every ring size. Still "dark icons for contrast" as the plan asks. |
+| D10 | Confirmations (undo, discard draft) are in-view cards, not system alerts. | SwiftUI alert buttons do not reliably carry accessibility identifiers; UI tests need them. |
+| D11 | The `RecordController` is created once at app level, not in `CameraScreen.init`. | A SwiftUI view's `init` can run many times; each run built a throwaway engine and project folder. |
 
 ## Module boundary
 
@@ -431,7 +434,12 @@ audio track are allowed (silence for that span).
 | `camera.toast` | Transient status message (e.g. "Saved to Photos") |
 | `camera.micLevel` | Mic level meter (M1) |
 | `camera.countdown` | Countdown overlay number (M1) |
-| `undo.confirm` | Confirm button in the undo confirmation (M1) |
+| `undo.confirm`, `undo.cancel` | Buttons in the in-view undo confirmation card (M1) |
+| `discard.confirm`, `discard.cancel` | Buttons in the in-view "discard draft" card opened by `camera.close` (M1) |
+| `camera.focusLock` | Focus/exposure lock chip, shown while locked; tap to unlock (M1) |
+| `camera.exposure` | Exposure bias slider, shown while locked (M1) |
+| `review.screen`, `review.back`, `review.saveAll` | M1 placeholder review sheet: root, back to camera, save clips to Photos |
+| `light.close` | Close button of the light panel (M1) |
 | `light.panel` | Light panel sheet (M1) |
 | `light.brightness`, `light.warmth`, `light.ringSize` | Light panel sliders (M1) |
 | `light.power` | Light on/off toggle in the panel (M1) |
