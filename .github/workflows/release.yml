@@ -60,6 +60,35 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      # PRIVACY: this repo is public, so its Actions logs are public. GitHub masks exact secret
+      # values, but the account holder's legal name is embedded in the certificate and profile.
+      # The profile step masks that name before anything can print it, the keychain step masks
+      # the identity strings, build logs stay on the runner, and failures print only a redacted
+      # error summary. Never add `set -x`, never `cat` a profile or plist, never upload logs.
+      - name: Install provisioning profile
+        env:
+          PROFILE_BASE64: ${{ secrets.PROFILE_BASE64 }}
+        run: |
+          printf '%s' "$PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist" 2>/dev/null
+          TEAM_NAME="$(/usr/libexec/PlistBuddy -c 'Print :TeamName' "$RUNNER_TEMP/profile.plist" 2>/dev/null || true)"
+          if [ -n "$TEAM_NAME" ]; then
+            echo "::add-mask::$TEAM_NAME"
+            for word in $TEAM_NAME; do
+              if [ "${#word}" -ge 3 ]; then echo "::add-mask::$word"; fi
+            done
+          fi
+          UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")"
+          NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")"
+          for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            cp "$RUNNER_TEMP/profile.mobileprovision" "$dir/$UUID.mobileprovision"
+          done
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "Installed profile: $NAME ($UUID)"
+          rm -f "$RUNNER_TEMP/profile.plist" "$RUNNER_TEMP/profile.mobileprovision"
+
       - name: Create temporary keychain and import certificate
         env:
           DIST_CERT_P12_BASE64: ${{ secrets.DIST_CERT_P12_BASE64 }}
@@ -72,30 +101,23 @@ jobs:
           security set-keychain-settings "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           printf '%s' "$DIST_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
-          security import "$RUNNER_TEMP/dist.p12" -P "$DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security import "$RUNNER_TEMP/dist.p12" -P "$DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN" > /dev/null
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           # Add to the search list, keeping the existing keychains.
           EXISTING="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
           security list-keychains -d user -s "$KEYCHAIN" $EXISTING
-          security find-identity -v -p codesigning "$KEYCHAIN"
-          rm -f "$RUNNER_TEMP/dist.p12"
-
-      - name: Install provisioning profile
-        env:
-          PROFILE_BASE64: ${{ secrets.PROFILE_BASE64 }}
-        run: |
-          printf '%s' "$PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
-          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
-          UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")"
-          NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")"
-          for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
-            mkdir -p "$dir"
-            cp "$RUNNER_TEMP/profile.mobileprovision" "$dir/$UUID.mobileprovision"
+          # Mask every identity string (it contains the legal name), then print only a count.
+          IDS="$(security find-identity -v -p codesigning "$KEYCHAIN")"
+          printf '%s\n' "$IDS" | sed -nE 's/.*"(.+)".*/\1/p' | while IFS= read -r ident; do
+            echo "::add-mask::$ident"
           done
-          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
-          echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
-          echo "Installed profile: $NAME ($UUID)"
-          rm -f "$RUNNER_TEMP/profile.plist" "$RUNNER_TEMP/profile.mobileprovision"
+          COUNT="$(printf '%s\n' "$IDS" | grep -cE '^[[:space:]]+[0-9]+\)' || true)"
+          echo "Code-signing identities imported: $COUNT"
+          rm -f "$RUNNER_TEMP/dist.p12"
+          if [ "$COUNT" -lt 1 ]; then
+            echo "::error::No code-signing identity was imported from DIST_CERT_P12_BASE64."
+            exit 1
+          fi
 
       - name: Write signing config
         env:
@@ -117,18 +139,23 @@ jobs:
           BUILD_NUMBER: ${{ github.run_number }}
           BUILD_NOTES: ${{ inputs.notes }}
         run: |
-          set -o pipefail
           echo "Build number: $BUILD_NUMBER"
           if [ -n "$BUILD_NOTES" ]; then echo "Notes: $BUILD_NOTES"; fi
           mkdir -p build
-          xcodebuild archive \
+          if xcodebuild archive \
             -project GrandBlade.xcodeproj \
             -scheme GrandBlade \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath build/GrandBlade.xcarchive \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            -skipPackagePluginValidation 2>&1 | tee build/archive.log
+            -skipPackagePluginValidation > build/archive.log 2>&1; then
+            echo "Archive succeeded."
+          else
+            echo "::error::Archive failed. Error summary (signing identities redacted):"
+            bash scripts/ci/redacted-errors.sh build/archive.log
+            exit 1
+          fi
 
       - name: Export IPA
         env:
@@ -152,11 +179,17 @@ jobs:
           </dict>
           </plist>
           PLIST
-          plutil -lint build/ExportOptions.plist
-          xcodebuild -exportArchive \
+          plutil -lint build/ExportOptions.plist > /dev/null
+          if xcodebuild -exportArchive \
             -archivePath build/GrandBlade.xcarchive \
             -exportPath build/export \
-            -exportOptionsPlist build/ExportOptions.plist 2>&1 | tee build/export.log
+            -exportOptionsPlist build/ExportOptions.plist > build/export.log 2>&1; then
+            echo "Export succeeded."
+          else
+            echo "::error::Export failed. Error summary (signing identities redacted):"
+            bash scripts/ci/redacted-errors.sh build/export.log
+            exit 1
+          fi
 
       - name: Upload to TestFlight
         env:
@@ -170,20 +203,16 @@ jobs:
           printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$KEYDIR/AuthKey_${ASC_KEY_ID}.p8"
           chmod 600 "$KEYDIR/AuthKey_${ASC_KEY_ID}.p8"
           IPA="$(ls build/export/*.ipa | head -1)"
-          echo "Uploading $IPA as build $BUILD_NUMBER"
-          xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
-          echo "Uploaded build number $BUILD_NUMBER. It appears in TestFlight after Apple finishes processing."
+          echo "Uploading $(basename "$IPA") as build $BUILD_NUMBER"
+          if xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" > build/upload.log 2>&1; then
+            echo "Uploaded build number $BUILD_NUMBER. It appears in TestFlight after Apple finishes processing."
+          else
+            echo "::error::Upload failed. Error summary (redacted):"
+            bash scripts/ci/redacted-errors.sh build/upload.log
+            exit 1
+          fi
 
-      - name: Upload logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-logs
-          path: |
-            build/archive.log
-            build/export.log
-          retention-days: 7
-          if-no-files-found: ignore
+      # No log artifact: artifacts of a public repo are public and are not masked.
 
       - name: Cleanup
         if: always()
