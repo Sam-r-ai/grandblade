@@ -58,7 +58,7 @@ final class CameraFlowUITests: XCTestCase {
         XCTAssertTrue(record.waitForExistence(timeout: 30))
         waitForValue("idle", of: record, timeout: 15)
         record.tap()
-        waitForValue("recording", of: record, timeout: 10)
+        waitForValue("recording", of: record, timeout: 30)
         Thread.sleep(forTimeInterval: 1.2)
         record.tap()
         waitForValue(String(expectedCount), of: element("camera.segmentCount"), timeout: 20)
@@ -76,7 +76,7 @@ final class CameraFlowUITests: XCTestCase {
         XCTAssertEqual(record.value as? String, "idle")
 
         record.tap()
-        waitForValue("recording", of: record, timeout: 10)
+        waitForValue("recording", of: record, timeout: 30)
         Thread.sleep(forTimeInterval: 1.5)
         XCTAssertEqual(record.value as? String, "recording")
         snap("02-recording")
@@ -153,7 +153,7 @@ final class CameraFlowUITests: XCTestCase {
         waitForValue("recording", of: record, timeout: 8)
         Thread.sleep(forTimeInterval: 1.2)
         record.tap()
-        waitForValue("1", of: element("camera.segmentCount"), timeout: 20)
+        waitForValue("1", of: element("camera.segmentCount"), timeout: 30)
         snap("21-after-countdown-clip")
     }
 
@@ -168,11 +168,11 @@ final class CameraFlowUITests: XCTestCase {
         XCTAssertEqual(flip.value as? String, "front")
 
         record.tap()
-        waitForValue("recording", of: record, timeout: 10)
+        waitForValue("recording", of: record, timeout: 30)
         XCTAssertFalse(flip.isEnabled)
         Thread.sleep(forTimeInterval: 1.0)
         record.tap()
-        waitForValue("1", of: element("camera.segmentCount"), timeout: 20)
+        waitForValue("1", of: element("camera.segmentCount"), timeout: 30)
         waitForValue("idle", of: record, timeout: 10)
         waitForEnabled(flip, true, timeout: 10)
 

@@ -82,6 +82,10 @@ enum Persistence {
 
     /// The app's default on-disk store.
     static func makeDefaultContainer() throws -> ModelContainer {
+        // The store lives in Application Support, which does not exist yet on a fresh install.
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        }
         let config = ModelConfiguration(schema: schema)
         return try ModelContainer(for: schema, configurations: [config])
     }
