@@ -295,6 +295,51 @@ final class RecorderMachineTests: XCTestCase {
         XCTAssertEqual(s, before)
     }
 
+    // MARK: storage check (D13)
+
+    func testStorageCheckedBlockedWhileRecordingStops() {
+        var m = RecorderMachine()
+        _ = m.tapRecord(nowMs: 0, freeBytes: plenty)
+        let fx = m.storageChecked(freeBytes: 100_000_000)
+        XCTAssertEqual(fx, [.refuseLowStorage(freeBytes: 100_000_000), .stopCapture])
+        XCTAssertEqual(m.phase, .stopping)
+        // the file still arrives and is kept
+        XCTAssertEqual(m.captureFinished(fileName: "seg_1.mov", durationMs: 5000).count, 1)
+        XCTAssertEqual(m.phase, .paused)
+    }
+
+    func testStorageCheckedLowOrOkWhileRecordingDoesNothing() {
+        for free in [Int64(500_000_000), 1_999_999_999, 2_000_000_000, plenty] {
+            var m = RecorderMachine()
+            _ = m.tapRecord(nowMs: 0, freeBytes: plenty)
+            let before = m
+            XCTAssertEqual(m.storageChecked(freeBytes: free), [])
+            XCTAssertEqual(m, before)
+        }
+    }
+
+    func testStorageCheckedOutsideRecordingIsNoOp() {
+        var builders: [RecorderMachine] = [RecorderMachine(), machineWithSegments([1000])]
+        var counting = RecorderMachine(countdown: .three)
+        _ = counting.tapRecord(nowMs: 0, freeBytes: plenty)
+        builders.append(counting)
+        var stopping = RecorderMachine()
+        _ = stopping.tapRecord(nowMs: 0, freeBytes: plenty)
+        _ = stopping.tapStop()
+        builders.append(stopping)
+        var review = machineWithSegments([1000])
+        _ = review.finish()
+        builders.append(review)
+        var exporting = review
+        _ = exporting.startExport()
+        builders.append(exporting)
+        for var m in builders {
+            let before = m
+            XCTAssertEqual(m.storageChecked(freeBytes: 0), [])
+            XCTAssertEqual(m, before)
+        }
+    }
+
     // MARK: undo / discard
 
     func testUndoLast() {

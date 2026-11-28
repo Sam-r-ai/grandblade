@@ -156,12 +156,20 @@ public enum LightGeometry {
         LightSettings.clamp(inset, LightSettings.ringInsetRange) * screenWidth
     }
 
-    /// The preview frame inside the ring.
+    /// The preview frame inside the ring, keeping the recording's 9:16 shape (D12).
     public static func previewFrame(screenWidth: Double, screenHeight: Double, inset: Double) -> Rect {
         let t = ringThickness(screenWidth: screenWidth, inset: inset)
-        return Rect(x: t, y: t,
-                    width: max(0, screenWidth - 2 * t),
-                    height: max(0, screenHeight - 2 * t))
+        var width = screenWidth - 2 * t
+        var height = width * 16 / 9
+        let maxHeight = screenHeight - 2 * t
+        if height > maxHeight {
+            height = maxHeight
+            width = height * 9 / 16
+        }
+        width = max(0, width)
+        height = max(0, height)
+        return Rect(x: (screenWidth - width) / 2, y: (screenHeight - height) / 2,
+                    width: width, height: height)
     }
 
     /// max(12, min(40, ringThickness))

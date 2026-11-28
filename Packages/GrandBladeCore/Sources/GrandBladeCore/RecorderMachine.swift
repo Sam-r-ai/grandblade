@@ -168,6 +168,15 @@ public struct RecorderMachine: Equatable, Sendable {
         }
     }
 
+    /// D13: called every few seconds while recording. A take is stopped (and kept) when
+    /// free space has fallen below the block threshold.
+    public mutating func storageChecked(freeBytes: Int64) -> [RecorderEffect] {
+        guard case .recording = phase,
+              StoragePolicy.status(freeBytes: freeBytes) == .blocked else { return [] }
+        phase = .stopping
+        return [.refuseLowStorage(freeBytes: freeBytes), .stopCapture]
+    }
+
     public mutating func undoLast() -> [RecorderEffect] {
         guard canUndo, let last = segments.popLast() else { return [] }
         settleToRest()

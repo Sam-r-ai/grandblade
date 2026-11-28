@@ -192,15 +192,50 @@ final class LightSettingsTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(LightSettings.self, from: d), LightSettings.default)
     }
 
+    func testPreviewFrameKeeps916OnPhoneScreen() {
+        for inset in [0.04, 0.12, 0.30] {
+            let t = 402 * inset
+            let f = LightGeometry.previewFrame(screenWidth: 402, screenHeight: 874, inset: inset)
+            XCTAssertEqual(f.width, 402 - 2 * t, accuracy: 1e-9)
+            XCTAssertEqual(f.height, f.width * 16 / 9, accuracy: 1e-9)
+            XCTAssertEqual(f.x, t, accuracy: 1e-9)
+            XCTAssertEqual(f.y, (874 - f.height) / 2, accuracy: 1e-9)
+            XCTAssertLessThanOrEqual(f.height, 874 - 2 * t + 1e-9)
+        }
+        let f = LightGeometry.previewFrame(screenWidth: 402, screenHeight: 874, inset: 0.12)
+        XCTAssertEqual(f.height, 543.147, accuracy: 0.001)
+    }
+
+    func testPreviewFrameHeightLimited() {
+        // short wide screen: height limits, width follows 9:16, centered horizontally
+        let f = LightGeometry.previewFrame(screenWidth: 800, screenHeight: 400, inset: 0.1)
+        XCTAssertEqual(f.height, 240, accuracy: 1e-9)
+        XCTAssertEqual(f.width, 135, accuracy: 1e-9)
+        XCTAssertEqual(f.x, (800 - 135) / 2, accuracy: 1e-9)
+        XCTAssertEqual(f.y, 80, accuracy: 1e-9)
+    }
+
+    func testPreviewFrameFloorsAtZero() {
+        for (w, h) in [(0.0, 0.0), (-100.0, -100.0), (100.0, 10.0), (400.0, -50.0)] {
+            let f = LightGeometry.previewFrame(screenWidth: w, screenHeight: h, inset: 0.3)
+            XCTAssertGreaterThanOrEqual(f.width, 0)
+            XCTAssertGreaterThanOrEqual(f.height, 0)
+        }
+        let z = LightGeometry.previewFrame(screenWidth: 0, screenHeight: 0, inset: 0.12)
+        XCTAssertEqual(z.width, 0)
+        XCTAssertEqual(z.height, 0)
+    }
+
     func testGeometry() {
         XCTAssertEqual(LightGeometry.ringThickness(screenWidth: 400, inset: 0.12), 48, accuracy: 1e-9)
         XCTAssertEqual(LightGeometry.ringThickness(screenWidth: 400, inset: 0.5), 120, accuracy: 1e-9)
         XCTAssertEqual(LightGeometry.ringThickness(screenWidth: 400, inset: 0), 16, accuracy: 1e-9)
+        // 400x800 at 0.1: t = 40, width 320, height 568.89 (9:16), centered
         let f = LightGeometry.previewFrame(screenWidth: 400, screenHeight: 800, inset: 0.1)
         XCTAssertEqual(f.x, 40, accuracy: 1e-9)
-        XCTAssertEqual(f.y, 40, accuracy: 1e-9)
         XCTAssertEqual(f.width, 320, accuracy: 1e-9)
-        XCTAssertEqual(f.height, 720, accuracy: 1e-9)
+        XCTAssertEqual(f.height, 320 * 16 / 9, accuracy: 1e-9)
+        XCTAssertEqual(f.y, (800 - 320 * 16 / 9) / 2, accuracy: 1e-9)
         XCTAssertEqual(LightGeometry.cornerRadius(screenWidth: 400, inset: 0.04), 16, accuracy: 1e-9)
         XCTAssertEqual(LightGeometry.cornerRadius(screenWidth: 100, inset: 0.04), 12, accuracy: 1e-9)
         XCTAssertEqual(LightGeometry.cornerRadius(screenWidth: 400, inset: 0.3), 40, accuracy: 1e-9)
