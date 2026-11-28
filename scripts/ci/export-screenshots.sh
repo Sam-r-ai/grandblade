@@ -60,7 +60,10 @@ for it in items:
         n += 1
         name = f"{safe}-{n}{ext}"
     used.add(name.lower())
-    shutil.copyfile(src, os.path.join(out, name))
+    dst = os.path.join(out, name)
+    shutil.copyfile(src, dst)
+    if os.path.abspath(dst) != os.path.abspath(src):
+        os.remove(src)  # one file per screenshot: drop the hashed raw copy
     copied += 1
 print("readable copies written:", copied)
 PY

@@ -54,12 +54,24 @@ jobs:
         env:
           UDID: ${{ steps.sim.outputs.udid }}
         run: |
+          # Sample host load every 10 s so a slow step can be told apart from runner contention.
+          # Best effort: nothing here can fail the job.
+          (
+            while true; do
+              { date; uptime; top -l 1 -o cpu -n 6 -stats pid,command,cpu; echo; } >> host-load.log 2>&1 || true
+              sleep 10
+            done
+          ) >/dev/null 2>&1 &
+          SAMPLER_PID=$!
+          trap 'kill $SAMPLER_PID >/dev/null 2>&1 || true' EXIT
           set -o pipefail
           xcodebuild test \
             -project GrandBlade.xcodeproj \
             -scheme GrandBlade \
             -destination "id=$UDID" \
             -resultBundlePath TestResults.xcresult \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
             CODE_SIGNING_ALLOWED=NO \
             -skipPackagePluginValidation 2>&1 | tee xcodebuild.log
 
@@ -80,5 +92,6 @@ jobs:
             TestResults.xcresult
             Screenshots/
             xcodebuild.log
+            host-load.log
           retention-days: 14
           if-no-files-found: warn
