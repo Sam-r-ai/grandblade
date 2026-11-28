@@ -1,0 +1,443 @@
+# Grand Blade architecture and contracts
+
+This file pins the interfaces that separate pieces of the code agree on. `docs/PLAN.md` says
+*what* to build; this file says *how the pieces fit*. If you need to change a signature here,
+change this file in the same commit and say why in `PROGRESS.md`.
+
+## Decisions taken while building (on top of PLAN.md)
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Raw segments are `seg_<n>.mov`, not `.mp4`. The exported video is `export.mp4`. | `AVCaptureMovieFileOutput` always writes a QuickTime container on iOS; naming it `.mp4` would lie about the format. Export writes a real MP4. |
+| D2 | Segment numbers only go up (`nextSegmentIndex` = highest ever used + 1). | A late-finishing file can never be overwritten by the next take after an undo. |
+| D3 | The fake capture engine draws synthetic frames with `AVAssetWriter` instead of copying a bundled clip. | No binary asset in the repo; every fake segment has the real elapsed length, so progress-bar and merge tests are meaningful. |
+| D4 | App target uses Swift 5 language mode with minimal concurrency checking. The core package uses Swift 6 mode. | Each app compile error costs a 10 to 20 minute cloud round trip; core errors are caught locally in seconds. |
+| D5 | Capture results always arrive as events (`segmentFinished` / `segmentFailed`), never as a return value of `stopSegment`. | A call, a lock or backgrounding also ends a segment. One code path handles both. |
+| D6 | Bundle ID `com.grandblademedia.grandblade`, display name "Grand Blade". | Matches grandblademedia.com. It can change freely until the App Store Connect record exists. |
+| D7 | Signing for TestFlight is manual (distribution `.p12` + App Store profile in GitHub secrets), made from Windows with the App Store Connect API by `scripts/signing/setup-signing.mjs`. | No Mac, no portal clicking beyond creating the API key; the known no-Mac flow from the plan. |
+| D8 | Minimum iOS 17; capture rotation uses `videoRotationAngle` (iOS 17 API), fixed at 90 degrees (portrait). | Portrait 9:16 only in V1. |
+
+## Module boundary
+
+- `Packages/GrandBladeCore` — pure Swift. **Allowed imports: `Foundation` only.** No UIKit,
+  SwiftUI, AVFoundation, Combine, CoreGraphics, os, SwiftData. It must build and pass
+  `swift test` on Windows (`scripts/swift-core.ps1`) and on macOS.
+- `App/` — SwiftUI views and Apple-framework services. Imports `GrandBladeCore`.
+- Every decision that can be made without Apple frameworks lives in the core: state machine,
+  file naming, light colors and geometry, storage thresholds, formatting, progress-bar layout,
+  draft reconciliation. The app executes the core's decisions.
+
+## Core API (GrandBladeCore) — pinned
+
+All types are `public`, value types, `Sendable`, `Equatable`, and `Codable` where listed.
+
+### Models.swift
+```swift
+public enum CameraPosition: String, Codable, Sendable, CaseIterable {
+    case front, back
+    public var flipped: CameraPosition { get }
+}
+
+public enum ProjectStatus: String, Codable, Sendable { case draft, finished }
+
+public struct SegmentInfo: Codable, Equatable, Sendable, Identifiable {
+    public var id: UUID
+    public var order: Int            // 0-based position in the draft
+    public var fileName: String      // "seg_3.mov", relative to the project folder
+    public var durationMs: Int
+    public var trimStartMs: Int      // default 0
+    public var trimEndMs: Int        // default durationMs (untrimmed)
+    public var camera: CameraPosition
+    public var beatId: UUID?
+    public init(id: UUID = UUID(), order: Int, fileName: String, durationMs: Int,
+                trimStartMs: Int = 0, trimEndMs: Int? = nil,
+                camera: CameraPosition, beatId: UUID? = nil)
+    public var trimmedDurationMs: Int { get }   // max(0, trimEndMs - trimStartMs)
+}
+```
+
+### ProjectFiles.swift
+```swift
+public enum ProjectFiles {
+    public static let projectsFolderName = "projects"
+    public static let exportFileName = "export.mp4"
+    public static let thumbnailFileName = "thumb.jpg"
+    public static let transcriptFileName = "transcript.json"
+    public static let segmentExtension = "mov"
+    /// "projects/<UUID().uuidString>"
+    public static func folderPath(projectId: UUID) -> String
+    /// "seg_<index>.mov"; indices start at 1.
+    public static func segmentFileName(index: Int) -> String
+    /// "seg_12.mov" or "seg_12.mp4" -> 12; anything else -> nil.
+    public static func segmentIndex(fromFileName name: String) -> Int?
+    /// Highest index among valid segment names + 1, or 1 if none.
+    public static func nextSegmentIndex(existingFileNames: [String]) -> Int
+}
+```
+
+### StoragePolicy.swift
+```swift
+public enum StorageStatus: Equatable, Sendable { case ok, low, blocked }
+public enum StoragePolicy {
+    public static let warnBelowBytes: Int64 = 2_000_000_000
+    public static let blockBelowBytes: Int64 = 500_000_000
+    /// < block -> .blocked, < warn -> .low, else .ok
+    public static func status(freeBytes: Int64) -> StorageStatus
+}
+```
+
+### Countdown.swift
+```swift
+public enum CountdownOption: Int, Codable, Sendable, CaseIterable {
+    case off = 0, three = 3, ten = 10
+    public var next: CountdownOption { get }   // off -> three -> ten -> off
+    public var label: String { get }           // "Off", "3s", "10s"
+}
+```
+
+### RecorderMachine.swift — the recording state machine
+```swift
+public enum RecorderPhase: Equatable, Sendable {
+    case idle                              // no segments
+    case countdown(secondsLeft: Int)
+    case recording(startedAtMs: Int64)     // monotonic clock, ms
+    case stopping                          // stop sent, waiting for the file
+    case paused                            // >= 1 segment, not recording
+    case review
+    case exporting(progress: Double)
+    case finished
+}
+
+public enum RecorderEffect: Equatable, Sendable {
+    case startCapture(fileName: String)
+    case stopCapture
+    case deleteFile(fileName: String)
+    case saveSegment(SegmentInfo)          // persist the row
+    case removeSegment(id: UUID)           // delete the row
+    case switchCamera(to: CameraPosition)
+    case warnLowStorage(freeBytes: Int64)
+    case refuseLowStorage(freeBytes: Int64)
+    case discardedTooShort(fileName: String, durationMs: Int)
+    case beginExport
+    case cancelExport
+}
+
+public struct RecorderMachine: Equatable, Sendable {
+    public static let minimumSegmentMs = 300
+    public private(set) var phase: RecorderPhase
+    public private(set) var segments: [SegmentInfo]
+    public private(set) var camera: CameraPosition
+    public var countdown: CountdownOption
+    public private(set) var nextSegmentIndex: Int      // starts at 1
+    public private(set) var pendingFileName: String?   // file currently being recorded
+
+    public init(camera: CameraPosition = .front, countdown: CountdownOption = .off)
+
+    public var hasSegments: Bool { get }
+    public var isRecording: Bool { get }   // .recording or .stopping
+    public var canFlip: Bool { get }       // .idle or .paused
+    public var canUndo: Bool { get }       // .paused and hasSegments
+    public var canFinish: Bool { get }     // .paused and hasSegments
+    public var totalRecordedMs: Int { get }            // sum of durationMs
+    public func elapsedMs(nowMs: Int64) -> Int         // total + live time while .recording
+
+    /// Loads a saved draft: sorts by order, renumbers order 0..n-1, sets camera,
+    /// nextSegmentIndex = ProjectFiles.nextSegmentIndex(of the file names),
+    /// phase = .paused if any segments else .idle.
+    public mutating func restore(segments: [SegmentInfo], camera: CameraPosition)
+
+    // Events. Each returns the effects the app must perform, in order.
+    public mutating func tapRecord(nowMs: Int64, freeBytes: Int64) -> [RecorderEffect]
+    public mutating func countdownTick(nowMs: Int64) -> [RecorderEffect]
+    public mutating func tapStop() -> [RecorderEffect]
+    public mutating func captureFinished(fileName: String, durationMs: Int) -> [RecorderEffect]
+    public mutating func captureFailed(fileName: String) -> [RecorderEffect]
+    public mutating func interrupted() -> [RecorderEffect]
+    public mutating func undoLast() -> [RecorderEffect]
+    public mutating func discardAll() -> [RecorderEffect]
+    public mutating func flip() -> [RecorderEffect]
+    public mutating func finish() -> [RecorderEffect]
+    public mutating func returnToCamera() -> [RecorderEffect]
+    public mutating func startExport() -> [RecorderEffect]
+    public mutating func exportProgressed(_ progress: Double)
+    public mutating func exportFinished()
+    public mutating func exportFailed()
+    public mutating func cancelExport() -> [RecorderEffect]
+}
+```
+Transition rules (tests must cover every line):
+
+- `tapRecord` in `.idle`/`.paused`: storage `.blocked` -> `[.refuseLowStorage]`, nothing else
+  changes. Storage `.low` -> `.warnLowStorage` is the first effect, then continue.
+  Countdown `.off` -> phase `.recording(startedAtMs: nowMs)`, `pendingFileName` =
+  `segmentFileName(nextSegmentIndex)`, `nextSegmentIndex += 1`, effect `.startCapture(name)`.
+  Countdown on -> phase `.countdown(secondsLeft: countdown.rawValue)`, no capture effect.
+- `tapRecord` in `.countdown` cancels it: back to `.paused` if segments else `.idle`, `[]`.
+- `tapRecord` in `.recording` behaves exactly like `tapStop`. Any other phase: `[]`.
+- `countdownTick` in `.countdown(n)`: n > 1 -> `.countdown(n - 1)`, `[]`; n == 1 -> start
+  recording as above (no second storage check). Other phases: `[]`.
+- `tapStop` in `.recording` -> `.stopping`, `[.stopCapture]`. Otherwise `[]`.
+- `captureFinished(fileName, durationMs)` in `.recording` or `.stopping` (a finish can arrive
+  without a tap, e.g. an interruption): clears `pendingFileName`. If
+  `durationMs < minimumSegmentMs` -> `[.deleteFile(name), .discardedTooShort(name, ms)]`.
+  Else appends `SegmentInfo(order: segments.count, fileName, durationMs, camera)` ->
+  `[.saveSegment(segment)]`. Phase -> `.paused` if segments else `.idle`.
+  In any other phase -> `[]` (stale event).
+- `captureFailed(fileName)` in `.recording`/`.stopping` -> `[.deleteFile(name)]`, clears
+  pending, phase -> `.paused`/`.idle`. Otherwise `[]`.
+- `interrupted()`: `.countdown` -> cancelled as above, `[]`; `.recording` -> `.stopping`,
+  `[.stopCapture]`; otherwise `[]`.
+- `undoLast()` only when `canUndo`: removes the last segment ->
+  `[.removeSegment(id), .deleteFile(name)]`, phase -> `.paused`/`.idle`.
+- `discardAll()` in `.idle`/`.paused`/`.review`: for each segment, in order,
+  `.removeSegment(id)` then `.deleteFile(name)`; segments empty; phase `.idle`;
+  `nextSegmentIndex` is NOT reset.
+- `flip()` only when `canFlip`: camera toggled -> `[.switchCamera(to: newCamera)]`.
+- `finish()` when `canFinish` -> `.review`, `[]`. `returnToCamera()` in `.review` -> `.paused`.
+- `startExport()` in `.review` -> `.exporting(progress: 0)`, `[.beginExport]`.
+  `exportProgressed(p)` in `.exporting` clamps p to 0...1. `exportFinished()` in
+  `.exporting` -> `.finished`. `exportFailed()` in `.exporting` -> `.review`.
+  `cancelExport()` in `.exporting` -> `.review`, `[.cancelExport]`.
+- Every event not listed for the current phase returns `[]` and changes nothing.
+
+### LightSettings.swift
+```swift
+public struct RGBColor: Codable, Equatable, Sendable {
+    public var red: Double; public var green: Double; public var blue: Double   // 0...1
+    public init(red: Double, green: Double, blue: Double)
+    public init?(hex: String)                 // "#FFB46B" or "FFB46B"
+    public var hex: String { get }            // "#FFB46B", uppercase, rounded
+    public func scaled(by factor: Double) -> RGBColor   // multiplies channels, clamps 0...1
+    public static func lerp(_ a: RGBColor, _ b: RGBColor, _ t: Double) -> RGBColor  // t clamped
+}
+
+public struct LightSwatch: Codable, Equatable, Sendable, Identifiable {
+    public var id: String; public var name: String; public var color: RGBColor
+    /// Exactly these, in this order:
+    /// warm "Warm" #FFB46B, daylight "Daylight" #FFFFFF, cool "Cool" #CFE4FF,
+    /// rose "Rose" #FFB3C7, lavender "Lavender" #D9C2FF, mint "Mint" #C2FFE0
+    public static let all: [LightSwatch]
+    public static func swatch(id: String) -> LightSwatch?
+}
+
+public struct LightSettings: Codable, Equatable, Sendable {
+    public static let brightnessRange: ClosedRange<Double> = 0.10...1.0
+    public static let warmthRange: ClosedRange<Double> = -1.0...1.0
+    public static let ringInsetRange: ClosedRange<Double> = 0.04...0.30
+    public static let warm = RGBColor(hex: "#FFB46B")!      // warmth -1
+    public static let neutral = RGBColor(hex: "#FFFFFF")!   // warmth 0
+    public static let cool = RGBColor(hex: "#CFE4FF")!      // warmth +1
+    public var isOn: Bool          // default false
+    public var brightness: Double  // default 1.0
+    public var warmth: Double      // default 0
+    public var ringInset: Double   // default 0.12 (fraction of screen width, per side)
+    public var swatchId: String?   // default nil; when set and valid, overrides warmth
+    public init(isOn: Bool = false, brightness: Double = 1.0, warmth: Double = 0,
+                ringInset: Double = 0.12, swatchId: String? = nil)
+    public static let `default`: LightSettings
+    public func clamped() -> LightSettings
+    /// Swatch color if swatchId is valid; else warmth blend: lerp(neutral, warm, -w) for w < 0,
+    /// lerp(neutral, cool, w) for w >= 0 (w clamped to warmthRange).
+    public var baseColor: RGBColor { get }
+    /// baseColor scaled by clamped brightness.
+    public var ringColor: RGBColor { get }
+}
+
+public struct Rect: Equatable, Sendable {
+    public var x: Double; public var y: Double; public var width: Double; public var height: Double
+    public init(x: Double, y: Double, width: Double, height: Double)
+}
+
+public enum LightGeometry {
+    public static let screenBrightnessWhileOn: Double = 1.0
+    /// clamp(inset, ringInsetRange) * screenWidth
+    public static func ringThickness(screenWidth: Double, inset: Double) -> Double
+    /// The preview frame inside the ring: inset by ringThickness on all four sides.
+    public static func previewFrame(screenWidth: Double, screenHeight: Double, inset: Double) -> Rect
+    /// max(12, min(40, ringThickness))
+    public static func cornerRadius(screenWidth: Double, inset: Double) -> Double
+}
+```
+
+### SegmentBarLayout.swift
+```swift
+public struct BarPiece: Equatable, Sendable {
+    public var start: Double; public var width: Double; public var isLive: Bool  // fractions 0...1
+}
+public enum SegmentBarLayout {
+    /// There is no time cap, so the bar's full width is a scale that grows:
+    /// the smallest of 60_000, 180_000, 300_000, 600_000 ms that is >= totalMs,
+    /// else the next multiple of 600_000 that is >= totalMs.
+    public static func scaleMs(totalMs: Int) -> Int
+    /// One piece per segment (in order) plus a trailing live piece when liveMs != nil.
+    /// Fractions are relative to scaleMs(totalMs: sum + (liveMs ?? 0)).
+    public static func pieces(segmentDurationsMs: [Int], liveMs: Int?) -> [BarPiece]
+}
+```
+
+### CaptureMath.swift
+```swift
+public enum ZoomMath {
+    public static func clamp(_ factor: Double, min: Double, max: Double) -> Double
+    public static func pinched(base: Double, scale: Double, min: Double, max: Double) -> Double
+    public static func label(_ factor: Double) -> String   // 1 -> "1x", 1.5 -> "1.5x", 2.04 -> "2x"
+    public static let presets: [Double] = [1, 2]            // zoom button cycles through these
+    public static func nextPreset(after current: Double) -> Double
+}
+public enum ExposureMath {
+    public static let uiRange: ClosedRange<Double> = -2...2
+    public static func clampBias(_ bias: Double, min: Double, max: Double) -> Double
+}
+public enum AudioMeter {
+    /// dBFS (-160...0) to 0...1 with a -60 dB floor: clamp((db + 60) / 60, 0, 1)
+    public static func level(fromDecibels db: Double) -> Double
+    /// Instant attack, slow release: next >= previous ? next : max(next, previous - releasePerTick)
+    public static func smoothed(previous: Double, next: Double, releasePerTick: Double = 0.08) -> Double
+}
+public enum MirrorPolicy {
+    public static func previewMirrored(camera: CameraPosition, userWantsMirror: Bool) -> Bool
+    public static let recordedFileMirrored = false
+}
+```
+
+### Formatting.swift
+```swift
+public enum Formatting {
+    /// Floors to whole seconds: 0 -> "0:00", 7_900 -> "0:07", 65_000 -> "1:05", 3_723_000 -> "1:02:03"
+    public static func duration(ms: Int) -> String
+    /// Decimal units: 999 -> "999 B", 1_500 -> "1.5 KB", 2_000_000 -> "2.0 MB", 1_234_000_000 -> "1.23 GB"
+    public static func bytes(_ bytes: Int64) -> String
+}
+```
+
+### DraftReconciler.swift
+```swift
+public struct DraftReconciliation: Equatable, Sendable {
+    public var keep: [SegmentInfo]          // rows whose file exists, sorted, order renumbered 0..n-1
+    public var missingFileRowIds: [UUID]    // rows whose file is gone: delete the row
+    public var orphanFileNames: [String]    // segment files with no row (app killed mid-take), sorted by index
+}
+public enum DraftReconciler {
+    /// Only names that ProjectFiles.segmentIndex accepts count as segment files.
+    public static func reconcile(rows: [SegmentInfo], segmentFilesOnDisk: [String]) -> DraftReconciliation
+}
+```
+
+## App contracts — pinned
+
+### Capture (App/Services/CaptureEngine.swift)
+```swift
+import UIKit
+import GrandBladeCore
+
+struct CapturedSegment: Equatable { let url: URL; let durationMs: Int }
+
+enum CaptureEvent {
+    case interruptionBegan
+    case interruptionEnded
+    case segmentFinished(CapturedSegment)          // normal stop OR interruption
+    case segmentFailed(url: URL, message: String)
+    case runtimeError(String)
+}
+
+enum CaptureError: Error {
+    case cameraUnavailable, microphoneUnavailable, notConfigured
+    case alreadyRecording, notRecording
+    case configurationFailed(String)
+}
+
+@MainActor
+protocol CaptureEngine: AnyObject {
+    var position: CameraPosition { get }
+    var isRunning: Bool { get }
+    var isRecording: Bool { get }
+    var zoomRange: ClosedRange<Double> { get }          // device min...min(max, 10)
+    var exposureBiasRange: ClosedRange<Double> { get }
+    var hasTorch: Bool { get }
+    var events: AsyncStream<CaptureEvent> { get }       // one consumer: RecordController
+    var audioLevels: AsyncStream<Double> { get }        // 0...1 (AudioMeter.level), ~15 Hz
+
+    func configure(position: CameraPosition) async throws
+    func start()
+    func stop()
+    func makePreviewView() -> UIView
+    func setPreviewMirrored(_ mirrored: Bool)
+    func startSegment(url: URL) throws
+    func stopSegment()                                  // result arrives as an event
+    func flip() async throws -> CameraPosition
+    func setZoom(_ factor: Double)
+    func setTorch(_ on: Bool)
+    func lockFocusExposure(atPreviewPoint point: CGPoint)   // point in the preview view's coordinates
+    func unlockFocusExposure()
+    func setExposureBias(_ bias: Double)
+}
+```
+- `AVCaptureEngine` (device): one `AVCaptureSession`, preset `.hd1920x1080`, H.264 via
+  `setOutputSettings([AVVideoCodecKey: AVVideoCodecType.h264], for:)`, 30 fps locked
+  (`activeVideoMin/MaxFrameDuration = 1/30`), SDR (`automaticallyConfiguresCaptureDeviceForWideColor
+  = false`, `activeColorSpace = .sRGB`), audio from the default input, `AVCaptureMovieFileOutput`.
+  Movie connection: `videoRotationAngle = 90`, `automaticallyAdjustsVideoMirroring = false`,
+  `isVideoMirrored = MirrorPolicy.recordedFileMirrored`. Preview layer connection: rotation 90,
+  mirroring from `setPreviewMirrored`. All session work on a private serial queue. Audio level
+  by polling the movie output's audio connection `audioChannels.first?.averagePowerLevel`.
+  Observes `AVCaptureSession.wasInterruptedNotification`, `interruptionEndedNotification`,
+  `runtimeErrorNotification`. A recording that ends with an error but
+  `AVErrorRecordingSuccessfullyFinishedKey == true` is a `segmentFinished`.
+- `FakeCaptureEngine` (simulator and UI tests): preview is an animated color view labelled
+  "Simulator camera"; `startSegment` writes synthetic 30 fps H.264 frames with `AVAssetWriter`
+  in real time until `stopSegment`, then emits `segmentFinished` with the real elapsed length.
+  Audio level is a gentle synthetic wave.
+- Engine choice: `#if targetEnvironment(simulator)` or launch argument `-uitest` -> fake.
+
+### Video operations (App/Services/VideoOps.swift)
+```swift
+struct ClipRange: Equatable { let url: URL; let startMs: Int; let endMs: Int }
+
+protocol VideoOps {
+    func durationMs(of url: URL) async throws -> Int
+    func trim(_ url: URL, startMs: Int, endMs: Int, to output: URL) async throws
+    func merge(_ clips: [ClipRange], to output: URL, progress: @escaping (Double) -> Void) async throws
+    func extractAudio(from url: URL, to output: URL) async throws          // .m4a
+    func thumbnail(of url: URL, atMs: Int, to output: URL, maxDimension: Int) async throws  // JPEG
+}
+```
+`AVVideoOps`: `AVMutableComposition` + `AVMutableVideoComposition` with one layer instruction per
+clip applying that track's `preferredTransform`, render size 1080x1920, frame duration 1/30,
+`AVAssetExportSession` preset `AVAssetExportPreset1920x1080`, file type `.mp4`. Clips without an
+audio track are allowed (silence for that span).
+
+### Launch arguments (UI tests and debugging)
+| Argument | Effect |
+|---|---|
+| `-uitest` | Fake capture engine, fake Photos saver (records success, no prompt), permissions skipped, separate on-disk store `uitest.store` (so a relaunch can test draft resume). |
+| `-uitest-reset` | With `-uitest`: before anything loads, delete the uitest store, every project folder, and reset light settings to default. Used on the first launch of each UI test. |
+
+### Accessibility identifiers (UI tests depend on these exact strings)
+| Identifier | Element |
+|---|---|
+| `camera.screen` | Camera screen root |
+| `camera.record` | Record / stop button. Its accessibility value is `"recording"` or `"idle"`. |
+| `camera.light` | Light button (tap toggles; long-press opens the light panel) |
+| `camera.flip` | Flip camera (M1); value `"front"` or `"back"` |
+| `camera.timer` | Countdown option (M1); value `"Off"`, `"3s"`, `"10s"` |
+| `camera.zoom` | Zoom button (M1); value like `"1x"` |
+| `camera.undo` | Undo last segment (M1) |
+| `camera.done` | Done (M1) |
+| `camera.close` | Close (M1) |
+| `camera.elapsed` | Elapsed time label |
+| `camera.segmentCount` | Label whose value is the number of saved segments, e.g. `"3"` |
+| `camera.segmentBar` | Segmented progress bar (M1) |
+| `camera.ring` | The light ring (exists only while the light is on, front camera) |
+| `camera.toast` | Transient status message (e.g. "Saved to Photos") |
+| `camera.micLevel` | Mic level meter (M1) |
+| `camera.countdown` | Countdown overlay number (M1) |
+| `undo.confirm` | Confirm button in the undo confirmation (M1) |
+| `light.panel` | Light panel sheet (M1) |
+| `light.brightness`, `light.warmth`, `light.ringSize` | Light panel sliders (M1) |
+| `light.power` | Light on/off toggle in the panel (M1) |
+| `light.swatch.<id>` | Swatch buttons, e.g. `light.swatch.rose` (M1) |
+
+### Files on the phone
+`Documents/projects/<projectId>/` holds `seg_<n>.mov`, `export.mp4`, `thumb.jpg`,
+`transcript.json`. Light settings live in `UserDefaults` under `light.settings.v1` (JSON of
+`LightSettings`). Secrets (M4+) live in the Keychain only.

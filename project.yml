@@ -1,0 +1,113 @@
+# XcodeGen project definition. CI runs `xcodegen generate` to make GrandBlade.xcodeproj;
+# the .xcodeproj is never committed. Change targets, settings and Info.plist keys here.
+name: GrandBlade
+
+options:
+  bundleIdPrefix: com.grandblademedia
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+packages:
+  GrandBladeCore:
+    path: Packages/GrandBladeCore
+
+targets:
+  GrandBlade:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    dependencies:
+      - package: GrandBladeCore
+    configFiles:
+      Debug: Config/Signing.xcconfig
+      Release: Config/Signing.xcconfig
+    info:
+      path: Config/GrandBlade-Info.plist
+      properties:
+        CFBundleDisplayName: Grand Blade
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+        NSCameraUsageDescription: Grand Blade uses the camera to record your videos.
+        NSMicrophoneUsageDescription: Grand Blade uses the microphone to record sound with your videos.
+        NSPhotoLibraryAddUsageDescription: Grand Blade saves your finished videos to your photo library.
+        NSSpeechRecognitionUsageDescription: Grand Blade can make a transcript of your finished videos on your iPhone.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.grandblademedia.grandblade
+        PRODUCT_NAME: GrandBlade
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_PREVIEWS: YES
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+
+  GrandBladeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/UnitTests
+    dependencies:
+      - target: GrandBlade
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.grandblademedia.grandblade.tests
+
+  GrandBladeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/UITests
+    dependencies:
+      - target: GrandBlade
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.grandblademedia.grandblade.uitests
+        TEST_TARGET_NAME: GrandBlade
+
+schemes:
+  GrandBlade:
+    build:
+      targets:
+        GrandBlade: all
+        GrandBladeTests: [test]
+        GrandBladeUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - GrandBladeTests
+        - GrandBladeUITests
+    archive:
+      config: Release

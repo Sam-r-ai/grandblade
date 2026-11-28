@@ -1,0 +1,9 @@
+// Signing for the GrandBlade app target only (test targets and the Swift package are untouched).
+//
+// Simulator builds in CI pass CODE_SIGNING_ALLOWED=NO and need nothing here.
+// release.yml writes Config/Signing.local.xcconfig (git-ignored) with the manual
+// distribution settings, so the team ID and profile name never live in the repo.
+
+CODE_SIGN_STYLE = Automatic
+
+#include? "Signing.local.xcconfig"

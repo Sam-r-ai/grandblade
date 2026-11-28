@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # If this label is not available yet, change it to `macos-15` (Xcode 26 is
+    # installed there as a side-by-side version) and adjust nothing else.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode 26
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$XCODE" ]; then
+            echo "::error::No /Applications/Xcode_26*.app found on this runner. Installed Xcode versions:"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Core package tests
+        run: swift test --package-path Packages/GrandBladeCore
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Pick simulator
+        id: sim
+        run: |
+          UDID="$(bash scripts/ci/pick-simulator.sh)"
+          echo "Simulator UDID: $UDID"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Build and test on simulator
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project GrandBlade.xcodeproj \
+            -scheme GrandBlade \
+            -destination "id=$UDID" \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            -skipPackagePluginValidation 2>&1 | tee xcodebuild.log
+
+      - name: Failure summary
+        if: failure()
+        run: grep -E "error:|failed|FAILED" xcodebuild.log | head -100 || true
+
+      - name: Export screenshots
+        if: always()
+        run: bash scripts/ci/export-screenshots.sh TestResults.xcresult Screenshots
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: |
+            TestResults.xcresult
+            Screenshots/
+            xcodebuild.log
+          retention-days: 14
+          if-no-files-found: warn
