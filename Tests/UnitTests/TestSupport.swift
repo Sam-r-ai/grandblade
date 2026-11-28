@@ -68,8 +68,10 @@ enum TestSupport {
         let collector = SegmentCollector(engine: engine)
         let url = directory.appendingPathComponent(name)
 
-        let startedAt = Date()
+        // Start the wall clock after startSegment returns: the engine times from the end of
+        // writer setup, which can take hundreds of ms on a slow CI simulator.
         try engine.startSegment(url: url)
+        let startedAt = Date()
         try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         engine.stopSegment()
         let wallMs = Date().timeIntervalSince(startedAt) * 1000
