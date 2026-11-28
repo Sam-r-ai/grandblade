@@ -1,6 +1,10 @@
 import XCTest
 @testable import GrandBladeCore
 
+// On macOS, XCTest pulls in ApplicationServices whose Quickdraw header declares a C
+// `RGBColor`; pin the name to ours (the iOS app never sees the clash).
+typealias RGBColor = GrandBladeCore.RGBColor
+
 final class ModelsTests: XCTestCase {
     func testCameraFlipped() {
         XCTAssertEqual(CameraPosition.front.flipped, .back)
