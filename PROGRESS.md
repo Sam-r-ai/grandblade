@@ -65,18 +65,30 @@ stall was runner contention, not the fake engine, so the fake engine was left al
   keeps build logs on the runner and uploads no log artifact. Both release logs were scanned:
   no IDs, name or email in them.
 
-## Waiting on the owner
+## Device results, build 2 (2026-11-28)
 
-1. Build 2 finished Apple processing (ready in TestFlight). In App Store Connect > TestFlight, add yourself to an internal
-   testing group if it is not offered automatically.
-2. Install TestFlight on the iPhone (same Apple ID), install Grand Blade, run every check in
-   `TESTING.md` (M0 and M1) and report pass/fail with the iPhone model and iOS version.
+First run on a real iPhone (a 1170x2532-screen model). Evidence: the owner's screenshots, a
+screen recording, and one saved clip probed with ffprobe and checked frame by frame.
+
+| Check | Result | Evidence |
+|---|---|---|
+| M0.1 Install, M0.2 Permissions | pass | App opens to a live front camera with sound |
+| M0.3 Not mirrored | pass | Scene features sit on opposite sides in the preview vs the saved file (preview mirrored, file true). A text test would make it certain. |
+| M0.4 Saved to Photos | pass | "Saved 1 clip to Photos"; the clip has real audio (mean -37 dB, peak -18 dB) |
+| M0.5 Not HDR | pass | H.264 High, yuv420p 8-bit, bt709 transfer (not HLG), 1080x1920 portrait, 30/1 fps exactly, AAC 48 kHz |
+| M0.6 Ring light | pass (visual) | White ring, 9:16 hole, light pills readable; toggled on and off mid-take without stopping the recording |
+| M0.9 Framing | pass (approx.) | Ring-on preview and saved clip show the same framing |
+| M1.1 Segments, undo, discard | pass (partly) | Two segments, undo with confirmation, discard card; force-quit resume not yet shown |
+| M1.3 Mic meter | pass (idle part) | The meter shows different levels at 0:00 across screenshots, so it updates while not recording (the reviewers' main worry) |
+
+Not yet shown: brightness jump and restore (M0.6/M0.7), ring not in a ring-on clip (M0.8, true
+by construction), screen stays awake (M0.10), force-quit resume (M1.1), 10-minute take (M1.2),
+external mic (M1.3), flip and torch (M1.4/M1.5), focus/exposure (M1.6), interruptions (M1.7),
+timer and zoom (M1.8), light panel (M1.9). No bugs found so far.
 
 ## Known risks (device-only, watch these in TESTING.md)
 
-- Mic meter source (`audioChannels` on the movie output's audio connection) may sit still while
-  not recording (M1.3). Fallback: an `AVCaptureAudioDataOutput` for metering.
-- HDR-off, 30 fps lock and sRGB depend on the real device's formats (M0.5).
+- HDR-off held on the owner's iPhone; other models may expose different formats.
 - Focus/exposure lock polls `isAdjustingFocus`/`isAdjustingExposure` (M1.6).
 - Stop watchdog, background-task finalize and media-services restart cannot be triggered on the
   simulator (M1.7).
