@@ -5,5 +5,7 @@
 // distribution settings, so the team ID and profile name never live in the repo.
 
 CODE_SIGN_STYLE = Automatic
+// project.yml sets the app target's CODE_SIGN_IDENTITY to $(GB_CODE_SIGN_IDENTITY).
+GB_CODE_SIGN_IDENTITY = Apple Development
 
 #include? "Signing.local.xcconfig"

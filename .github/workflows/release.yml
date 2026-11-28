@@ -126,7 +126,7 @@ jobs:
           {
             echo "CODE_SIGN_STYLE = Manual"
             echo "DEVELOPMENT_TEAM = $APPLE_TEAM_ID"
-            echo "CODE_SIGN_IDENTITY = Apple Distribution"
+            echo "GB_CODE_SIGN_IDENTITY = Apple Distribution"
             echo "PROVISIONING_PROFILE_SPECIFIER = $PROFILE_NAME"
           } > Config/Signing.local.xcconfig
           echo "Wrote Config/Signing.local.xcconfig (profile: $PROFILE_NAME)"

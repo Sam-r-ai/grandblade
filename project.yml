@@ -61,6 +61,10 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.grandblademedia.grandblade
         PRODUCT_NAME: GrandBlade
+        # XcodeGen's iOS preset sets CODE_SIGN_IDENTITY ("iPhone Developer") at target level,
+        # which beats any xcconfig value. Route it through a variable that
+        # Config/Signing.xcconfig (and the CI-written Signing.local.xcconfig) controls.
+        CODE_SIGN_IDENTITY: $(GB_CODE_SIGN_IDENTITY)
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         GENERATE_INFOPLIST_FILE: NO
