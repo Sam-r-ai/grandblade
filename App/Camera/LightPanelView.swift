@@ -64,7 +64,7 @@ struct LightPanelView: View {
         .padding(18)
         .background(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Color(white: 0.09).opacity(0.94))
+                .fill(Color(white: 0.09))
                 .accessibilityElement()
                 .accessibilityLabel("Light settings")
                 .accessibilityIdentifier("light.panel")

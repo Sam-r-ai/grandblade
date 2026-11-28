@@ -38,7 +38,7 @@ struct SegmentBarView: View {
         .controlPill(Capsule(), ringOn: ringOn)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Progress")
-        .accessibilityValue("\(controller.segmentCount) segments")
+        .accessibilityValue("\(controller.segmentCount) segments, \(Formatting.duration(ms: controller.machine.totalRecordedMs))")
         .accessibilityIdentifier("camera.segmentBar")
     }
 }

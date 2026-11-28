@@ -49,6 +49,11 @@ final class RecordController {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
     @ObservationIgnored private var focusSquareTask: Task<Void, Never>?
+    @ObservationIgnored private var storageTask: Task<Void, Never>?
+    @ObservationIgnored private let freeBytes: () -> Int64
+    @ObservationIgnored private let storageCheckInterval: TimeInterval
+    @ObservationIgnored private var finalizeBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var finalizeTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var engineReady = false
     @ObservationIgnored private var starting = false
     @ObservationIgnored private var draftLoaded = false
@@ -60,8 +65,12 @@ final class RecordController {
          lightStore: LightSettingsStore,
          brightness: BrightnessController,
          projects: ProjectStore,
-         skipPermissions: Bool = false) {
+         skipPermissions: Bool = false,
+         freeBytes: @escaping () -> Int64 = { StorageInfo.freeBytes() },
+         storageCheckInterval: TimeInterval = 5) {
         self.engine = engine
+        self.freeBytes = freeBytes
+        self.storageCheckInterval = storageCheckInterval
         self.photoSaver = photoSaver
         self.lightStore = lightStore
         self.brightness = brightness
@@ -106,6 +115,9 @@ final class RecordController {
     var canDiscard: Bool {
         return machine.phase == .idle || machine.phase == .paused
     }
+
+    /// Close (discard draft) needs something to discard and nothing being captured.
+    var canClose: Bool { canDiscard && segmentCount > 0 }
 
     var canChangeTimer: Bool {
         return countdownSecondsLeft == nil && !machine.isRecording
@@ -173,6 +185,7 @@ final class RecordController {
         if machine.isRecording {
             perform(machine.interrupted())
         }
+        turnTorchOff()
         brightness.restore()
         engine.stop()
     }
@@ -191,18 +204,27 @@ final class RecordController {
             }
             updateBrightness()
         case .inactive:
+            // D14: Control Center, banners and the app-switcher peek do not end a take.
             sceneIsActive = false
-            interruptCapture()
             brightness.restore()
         case .background:
             sceneIsActive = false
+            UIApplication.shared.isIdleTimerDisabled = false
             interruptCapture()
+            turnTorchOff()
             brightness.restore()
             if engineReady {
                 engine.stop()
             }
         @unknown default:
             break
+        }
+    }
+
+    private func turnTorchOff() {
+        if torchOn {
+            engine.setTorch(false)
+            torchOn = false
         }
     }
 
@@ -217,7 +239,7 @@ final class RecordController {
     func toggleRecord() {
         guard engineReady, !isFlipping else { return }
         let effects = machine.tapRecord(nowMs: RecordController.monotonicMs(),
-                                        freeBytes: StorageInfo.freeBytes())
+                                        freeBytes: freeBytes())
         perform(effects)
     }
 
@@ -244,7 +266,7 @@ final class RecordController {
     }
 
     func requestDiscard() {
-        guard canDiscard else { return }
+        guard canDiscard, segmentCount > 0 else { return }
         showDiscardCard = true
     }
 
@@ -400,6 +422,7 @@ final class RecordController {
                     showToast("Could not start recording")
                 }
             case .stopCapture:
+                beginFinalizeBackgroundTask()
                 engine.stopSegment()
             case .deleteFile(let fileName):
                 let url = projectURL.appendingPathComponent(fileName)
@@ -421,6 +444,58 @@ final class RecordController {
             }
         }
         syncCountdownTask()
+        syncStorageTask()
+    }
+
+    // MARK: Storage check while recording (D13)
+
+    /// Runs exactly one repeating free-space check while a take is recording; cancels it otherwise.
+    private func syncStorageTask() {
+        if isRecordingPhase {
+            guard storageTask == nil else { return }
+            let nanoseconds = UInt64(max(0.01, storageCheckInterval) * 1_000_000_000)
+            storageTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: nanoseconds)
+                    guard let self = self, !Task.isCancelled else { return }
+                    guard self.isRecordingPhase else { return }
+                    let effects = self.machine.storageChecked(freeBytes: self.freeBytes())
+                    self.perform(effects)
+                    if !effects.isEmpty {
+                        self.showToast("Storage is full, recording stopped")
+                    }
+                }
+            }
+        } else if let task = storageTask {
+            task.cancel()
+            storageTask = nil
+        }
+    }
+
+    // MARK: Finalizing a segment survives a lock or background (D15)
+
+    private func beginFinalizeBackgroundTask() {
+        guard finalizeBackgroundTask == .invalid else { return }
+        finalizeBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "finalize-segment") { [weak self] in
+            Task { @MainActor in
+                self?.endFinalizeBackgroundTask()
+            }
+        }
+        finalizeTimeoutTask?.cancel()
+        finalizeTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            if !Task.isCancelled {
+                self?.endFinalizeBackgroundTask()
+            }
+        }
+    }
+
+    private func endFinalizeBackgroundTask() {
+        finalizeTimeoutTask?.cancel()
+        finalizeTimeoutTask = nil
+        guard finalizeBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(finalizeBackgroundTask)
+        finalizeBackgroundTask = .invalid
     }
 
     // MARK: Countdown ticking
@@ -495,9 +570,11 @@ final class RecordController {
         case .segmentFinished(let segment):
             perform(machine.captureFinished(fileName: segment.url.lastPathComponent,
                                             durationMs: segment.durationMs))
+            endFinalizeBackgroundTask()
         case .segmentFailed(let url, _):
             perform(machine.captureFailed(fileName: url.lastPathComponent))
             showToast("Recording failed")
+            endFinalizeBackgroundTask()
         case .interruptionBegan:
             interruptCapture()
         case .interruptionEnded:

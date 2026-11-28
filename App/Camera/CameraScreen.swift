@@ -23,8 +23,10 @@ struct CameraScreen: View {
                 CameraControls(controller: controller, ringOn: ringOn)
 
                 if controller.showLightPanel {
-                    VStack {
-                        Spacer()
+                    VStack(spacing: 0) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { controller.showLightPanel = false }
                         LightPanelView(controller: controller)
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))

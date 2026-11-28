@@ -80,8 +80,8 @@ struct CameraControls: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!controller.canDiscard)
-        .opacity(controller.canDiscard ? 1 : 0.45)
+        .disabled(!controller.canClose)
+        .opacity(controller.canClose ? 1 : 0.35)
         .accessibilityLabel("Close")
         .accessibilityIdentifier("camera.close")
     }
