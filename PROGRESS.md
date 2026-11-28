@@ -54,15 +54,23 @@ Sonnet reviewers (device correctness; spec, tests and CI) found 28 issues, and a
 landed the 21 accepted ones. One reviewer refuted the lead's diagnosis of slow UI tests: the
 stall was runner contention, not the fake engine, so the fake engine was left alone.
 
+## TestFlight (2026-11-28)
+
+- The owner enrolled, created the API key and the app record. `setup-signing.mjs` made the
+  distribution certificate and App Store profile and set the 7 GitHub secrets on the first try.
+  The signing files live only in the owner's private folder outside the repo.
+- Release run 1 failed: XcodeGen's preset forced a development identity (fixed with
+  `GB_CODE_SIGN_IDENTITY`). Release run 2 archived, exported and **uploaded build 2 to TestFlight**.
+- Release logs are public, so `release.yml` masks the account holder's name and identity strings,
+  keeps build logs on the runner and uploads no log artifact. Both release logs were scanned:
+  no IDs, name or email in them.
+
 ## Waiting on the owner
 
-1. Enroll in the Apple Developer Program ($99/year).
-2. Create an App Store Connect API key with Admin access; download the `.p8` (once only) and keep
-   it outside the repo. Give Claude the Key ID, Issuer ID, Team ID and the `.p8` location.
-   Claude runs `setup-signing.mjs`. Steps in plain words: `docs/SIGNING.md`.
-3. Create the app record in App Store Connect with bundle ID `com.grandblademedia.grandblade`.
-4. Claude runs `release.yml`; install from TestFlight; run every check in `TESTING.md` (M0 and M1)
-   and report pass/fail with your iPhone model and iOS version.
+1. Build 2 finished Apple processing (ready in TestFlight). In App Store Connect > TestFlight, add yourself to an internal
+   testing group if it is not offered automatically.
+2. Install TestFlight on the iPhone (same Apple ID), install Grand Blade, run every check in
+   `TESTING.md` (M0 and M1) and report pass/fail with the iPhone model and iOS version.
 
 ## Known risks (device-only, watch these in TESTING.md)
 
