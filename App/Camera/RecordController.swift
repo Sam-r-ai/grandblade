@@ -10,7 +10,8 @@ enum CameraPermission: Equatable {
     case denied
 }
 
-/// Single owner of the Camera screen's state. RecorderMachine decides; this class executes.
+/// Single owner of the Camera screen state. RecorderMachine decides; this class executes.
+/// Created once at app level (D11) and handed to the screens.
 @Observable
 @MainActor
 final class RecordController {
@@ -20,57 +21,66 @@ final class RecordController {
     var lightSettings: LightSettings
     private(set) var toast: String?
     private(set) var permission: CameraPermission = .checking
-    private(set) var savedCount: Int = 0
     private(set) var cameraPosition: CameraPosition = .front
     private(set) var torchOn: Bool = false
     private(set) var audioLevel: Double = 0
     private(set) var engineError: String?
+    private(set) var zoomFactor: Double = 1
+    private(set) var focusLocked: Bool = false
+    private(set) var focusPoint: CGPoint?
+    private(set) var exposureBias: Double = 0
+    private(set) var isFlipping: Bool = false
 
-    let projectId: UUID
-    let projectURL: URL
+    var showUndoCard: Bool = false
+    var showDiscardCard: Bool = false
+    var showLightPanel: Bool = false
+
     let engine: any CaptureEngine
 
     // MARK: Not observed
 
     @ObservationIgnored private let photoSaver: any PhotoSaving
-    @ObservationIgnored private let store: LightSettingsStore
+    @ObservationIgnored private let lightStore: LightSettingsStore
     @ObservationIgnored private let brightness: BrightnessController
+    @ObservationIgnored private let projects: ProjectStore
     @ObservationIgnored private let skipPermissions: Bool
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var levelTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var countdownTask: Task<Void, Never>?
+    @ObservationIgnored private var focusSquareTask: Task<Void, Never>?
     @ObservationIgnored private var engineReady = false
     @ObservationIgnored private var starting = false
+    @ObservationIgnored private var draftLoaded = false
     @ObservationIgnored private var cameraVisible = false
     @ObservationIgnored private var sceneIsActive = true
 
     init(engine: any CaptureEngine,
          photoSaver: any PhotoSaving,
-         store: LightSettingsStore,
+         lightStore: LightSettingsStore,
          brightness: BrightnessController,
-         documentsURL: URL? = nil,
+         projects: ProjectStore,
          skipPermissions: Bool = false) {
         self.engine = engine
         self.photoSaver = photoSaver
-        self.store = store
+        self.lightStore = lightStore
         self.brightness = brightness
+        self.projects = projects
         self.skipPermissions = skipPermissions
         self.machine = RecorderMachine(camera: .front)
-        self.lightSettings = store.load()
-
-        let id = UUID()
-        self.projectId = id
-        let docs = documentsURL ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let folder = docs.appendingPathComponent(ProjectFiles.folderPath(projectId: id), isDirectory: true)
-        self.projectURL = folder
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        self.lightSettings = lightStore.load()
 
         startConsumers()
     }
 
     // MARK: Derived
 
+    var projectId: UUID { projects.projectId }
+    var projectURL: URL { projects.projectURL }
+
     var isRecording: Bool { machine.isRecording }
+
+    var segmentCount: Int { machine.segments.count }
 
     /// The ring is drawn only for the front camera with the light on.
     var ringVisible: Bool { lightSettings.isOn && cameraPosition == .front }
@@ -78,8 +88,41 @@ final class RecordController {
     /// What the light button shows: the ring on the front camera, the torch on the back.
     var isLightOn: Bool { cameraPosition == .front ? lightSettings.isOn : torchOn }
 
+    var countdownSecondsLeft: Int? {
+        if case .countdown(let seconds) = machine.phase {
+            return seconds
+        }
+        return nil
+    }
+
+    var isRecordingPhase: Bool {
+        if case .recording = machine.phase {
+            return true
+        }
+        return false
+    }
+
+    /// Discarding is only possible when nothing is being captured.
+    var canDiscard: Bool {
+        return machine.phase == .idle || machine.phase == .paused
+    }
+
+    var canChangeTimer: Bool {
+        return countdownSecondsLeft == nil && !machine.isRecording
+    }
+
+    var canFlip: Bool { machine.canFlip && !isFlipping }
+
+    var isInReview: Bool { machine.phase == .review }
+
     nonisolated static func monotonicMs() -> Int64 {
         return Int64(ProcessInfo.processInfo.systemUptime * 1000)
+    }
+
+    /// Milliseconds of the take in progress (nil unless recording).
+    func liveMs(nowMs: Int64) -> Int? {
+        guard isRecordingPhase else { return nil }
+        return max(0, machine.elapsedMs(nowMs: nowMs) - machine.totalRecordedMs)
     }
 
     // MARK: Lifecycle
@@ -96,6 +139,12 @@ final class RecordController {
         guard !starting else { return }
         starting = true
         defer { starting = false }
+
+        if !draftLoaded {
+            await projects.reconcile()
+            machine.restore(segments: projects.segments(), camera: .front)
+            draftLoaded = true
+        }
 
         if skipPermissions {
             permission = .granted
@@ -143,15 +192,11 @@ final class RecordController {
             updateBrightness()
         case .inactive:
             sceneIsActive = false
-            if machine.isRecording {
-                perform(machine.interrupted())
-            }
+            interruptCapture()
             brightness.restore()
         case .background:
             sceneIsActive = false
-            if machine.isRecording {
-                perform(machine.interrupted())
-            }
+            interruptCapture()
             brightness.restore()
             if engineReady {
                 engine.stop()
@@ -161,31 +206,177 @@ final class RecordController {
         }
     }
 
-    // MARK: Intents
+    private func interruptCapture() {
+        if machine.isRecording || countdownSecondsLeft != nil {
+            perform(machine.interrupted())
+        }
+    }
+
+    // MARK: Record, countdown, timer
 
     func toggleRecord() {
-        guard engineReady else { return }
+        guard engineReady, !isFlipping else { return }
         let effects = machine.tapRecord(nowMs: RecordController.monotonicMs(),
                                         freeBytes: StorageInfo.freeBytes())
         perform(effects)
     }
 
+    func flipCamera() {
+        guard canFlip else { return }
+        perform(machine.flip())
+    }
+
+    func cycleTimer() {
+        guard canChangeTimer else { return }
+        machine.countdown = machine.countdown.next
+    }
+
+    // MARK: Undo, discard, done
+
+    func requestUndo() {
+        guard machine.canUndo else { return }
+        showUndoCard = true
+    }
+
+    func confirmUndo() {
+        showUndoCard = false
+        perform(machine.undoLast())
+    }
+
+    func requestDiscard() {
+        guard canDiscard else { return }
+        showDiscardCard = true
+    }
+
+    func confirmDiscard() {
+        showDiscardCard = false
+        perform(machine.discardAll())
+        projects.discardDraft()
+        machine.restore(segments: [], camera: machine.camera)
+    }
+
+    func finish() {
+        perform(machine.finish())
+    }
+
+    func returnToCamera() {
+        guard machine.phase == .review else { return }
+        perform(machine.returnToCamera())
+    }
+
+    /// Placeholder for the M1 review sheet: puts every clip in Photos.
+    func saveAllToPhotos() {
+        let urls = machine.segments.map { projectURL.appendingPathComponent($0.fileName) }
+        let saver = photoSaver
+        Task {
+            var saved = 0
+            for url in urls {
+                do {
+                    try await saver.saveVideo(at: url)
+                    saved += 1
+                } catch {
+                    continue
+                }
+            }
+            if saved == urls.count {
+                self.showToast(saved == 1 ? "Saved 1 clip to Photos" : "Saved \(saved) clips to Photos")
+            } else {
+                self.showToast("Could not save to Photos")
+            }
+        }
+    }
+
+    // MARK: Zoom, focus, exposure
+
+    func pinchZoom(base: Double, scale: Double) {
+        let range = engine.zoomRange
+        applyZoom(ZoomMath.pinched(base: base, scale: scale, min: range.lowerBound, max: range.upperBound))
+    }
+
+    func cycleZoom() {
+        let range = engine.zoomRange
+        let next = ZoomMath.nextPreset(after: zoomFactor)
+        applyZoom(ZoomMath.clamp(next, min: range.lowerBound, max: range.upperBound))
+    }
+
+    private func applyZoom(_ value: Double) {
+        zoomFactor = value
+        engine.setZoom(value)
+    }
+
+    func lockFocus(atPreviewPoint point: CGPoint) {
+        guard engineReady else { return }
+        engine.lockFocusExposure(atPreviewPoint: point)
+        if !focusLocked {
+            exposureBias = 0
+            engine.setExposureBias(0)
+        }
+        focusLocked = true
+        focusPoint = point
+        focusSquareTask?.cancel()
+        focusSquareTask = Task {
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            if !Task.isCancelled {
+                self.focusPoint = nil
+            }
+        }
+    }
+
+    func unlockFocus() {
+        engine.unlockFocusExposure()
+        clearFocusState()
+        exposureBias = 0
+        engine.setExposureBias(0)
+    }
+
+    private func clearFocusState() {
+        focusLocked = false
+        focusPoint = nil
+        focusSquareTask?.cancel()
+        focusSquareTask = nil
+    }
+
+    func setExposure(_ value: Double) {
+        let range = exposureSliderRange
+        let clamped = ExposureMath.clampBias(value, min: range.lowerBound, max: range.upperBound)
+        exposureBias = clamped
+        engine.setExposureBias(clamped)
+    }
+
+    /// The slider range: the UI range clamped to what the device supports.
+    var exposureSliderRange: ClosedRange<Double> {
+        let range = engine.exposureBiasRange
+        let lower = max(ExposureMath.uiRange.lowerBound, range.lowerBound)
+        let upper = min(ExposureMath.uiRange.upperBound, range.upperBound)
+        return lower < upper ? lower...upper : 0...0
+    }
+
+    // MARK: Light and brightness
+
+    /// Tap on the light button: the ring on the front camera, the torch on the back.
     func toggleLight() {
         if cameraPosition == .front {
-            lightSettings.isOn.toggle()
-            store.save(lightSettings)
-            updateBrightness()
+            updateLight { $0.isOn.toggle() }
+        } else if !engine.hasTorch {
+            showToast("No light on this camera")
         } else {
             torchOn.toggle()
             engine.setTorch(torchOn)
         }
     }
 
+    /// Changes the light settings, saves them at once and refreshes the screen brightness.
+    func updateLight(_ change: (inout LightSettings) -> Void) {
+        var next = lightSettings
+        change(&next)
+        lightSettings = next.clamped()
+        lightStore.save(lightSettings)
+        updateBrightness()
+    }
+
     func openSettings() {
         Permissions.openSettings()
     }
-
-    // MARK: Light and brightness
 
     private func updateBrightness() {
         if ringVisible && sceneIsActive && cameraVisible {
@@ -214,8 +405,11 @@ final class RecordController {
                 let url = projectURL.appendingPathComponent(fileName)
                 try? FileManager.default.removeItem(at: url)
             case .saveSegment(let segment):
-                savedCount += 1
-                saveToPhotos(fileName: segment.fileName)
+                projects.addSegment(segment)
+            case .removeSegment(let id):
+                projects.removeSegment(id: id)
+            case .switchCamera:
+                startFlip()
             case .warnLowStorage:
                 showToast("Storage is running low")
             case .refuseLowStorage:
@@ -226,18 +420,54 @@ final class RecordController {
                 break
             }
         }
+        syncCountdownTask()
     }
 
-    private func saveToPhotos(fileName: String) {
-        let url = projectURL.appendingPathComponent(fileName)
-        let saver = photoSaver
-        Task {
-            do {
-                try await saver.saveVideo(at: url)
-                self.showToast("Saved to Photos")
-            } catch {
-                self.showToast("Could not save to Photos")
+    // MARK: Countdown ticking
+
+    /// Runs exactly one ticking task while the machine is counting down; cancels it otherwise.
+    private func syncCountdownTask() {
+        if countdownSecondsLeft != nil {
+            guard countdownTask == nil else { return }
+            countdownTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self = self, !Task.isCancelled else { return }
+                    guard self.countdownSecondsLeft != nil else { return }
+                    let effects = self.machine.countdownTick(nowMs: RecordController.monotonicMs())
+                    self.perform(effects)
+                }
             }
+        } else if let task = countdownTask {
+            task.cancel()
+            countdownTask = nil
+        }
+    }
+
+    // MARK: Flip
+
+    private func startFlip() {
+        isFlipping = true
+        let hadTorch = torchOn
+        Task { [weak self] in
+            guard let self = self else { return }
+            if hadTorch {
+                self.engine.setTorch(false)
+            }
+            do {
+                let position = try await self.engine.flip()
+                self.cameraPosition = position
+                self.engine.setPreviewMirrored(MirrorPolicy.previewMirrored(camera: position, userWantsMirror: true))
+                self.torchOn = false
+                self.applyZoom(1)
+                self.clearFocusState()
+                self.exposureBias = 0
+                self.updateBrightness()
+            } catch {
+                self.machine.restore(segments: self.machine.segments, camera: self.engine.position)
+                self.showToast("Could not switch camera")
+            }
+            self.isFlipping = false
         }
     }
 
@@ -269,7 +499,7 @@ final class RecordController {
             perform(machine.captureFailed(fileName: url.lastPathComponent))
             showToast("Recording failed")
         case .interruptionBegan:
-            perform(machine.interrupted())
+            interruptCapture()
         case .interruptionEnded:
             break
         case .runtimeError:

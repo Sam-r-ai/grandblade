@@ -444,6 +444,7 @@ audio track are allowed (silence for that span).
 | `light.brightness`, `light.warmth`, `light.ringSize` | Light panel sliders (M1) |
 | `light.power` | Light on/off toggle in the panel (M1) |
 | `light.swatch.<id>` | Swatch buttons, e.g. `light.swatch.rose` (M1) |
+| `review.toast` | Status message inside the M1 review sheet (e.g. "Saved 2 clips to Photos") |
 
 ### Files on the phone
 `Documents/projects/<projectId>/` holds `seg_<n>.mov`, `export.mp4`, `thumb.jpg`,

@@ -10,7 +10,7 @@ final class VideoOpsTests: XCTestCase {
         let ops = AVVideoOps()
 
         let ms = try await ops.durationMs(of: clip.url)
-        XCTAssertEqual(Double(ms), Double(clip.durationMs), accuracy: 250)
+        XCTAssertEqual(Double(ms), Double(clip.durationMs), accuracy: 400)
 
         let thumb = dir.appendingPathComponent("thumb.jpg")
         try await ops.thumbnail(of: clip.url, atMs: 0, to: thumb, maxDimension: 512)

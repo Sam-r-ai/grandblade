@@ -2,20 +2,21 @@ import SwiftUI
 
 struct RecordButton: View {
     let isRecording: Bool
-    let tint: Color
+    let ringOn: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             ZStack {
                 Circle()
-                    .strokeBorder(tint, lineWidth: 4)
+                    .strokeBorder(CameraTheme.ink(ringOn), lineWidth: 4)
                     .frame(width: 80, height: 80)
                 RoundedRectangle(cornerRadius: isRecording ? 8 : 30, style: .continuous)
-                    .fill(Color(red: 1.0, green: 0.27, blue: 0.23))
+                    .fill(CameraTheme.recordRed)
                     .frame(width: isRecording ? 30 : 60, height: isRecording ? 30 : 60)
             }
-            .frame(width: 88, height: 88)
+            .frame(width: 92, height: 92)
+            .controlPill(Circle(), ringOn: ringOn)
             .contentShape(Circle())
             .animation(.easeInOut(duration: 0.18), value: isRecording)
         }

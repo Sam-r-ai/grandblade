@@ -3,63 +3,74 @@ import GrandBladeCore
 
 @MainActor
 struct CameraScreen: View {
-    @State private var controller: RecordController
+    let controller: RecordController
     @Environment(\.scenePhase) private var scenePhase
-
-    init() {
-        _controller = State(initialValue: AppEnvironment.makeController())
-    }
+    @State private var zoomAtGestureStart: Double?
 
     var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            let ringOn = controller.ringVisible
-            let inset = controller.lightSettings.ringInset
-            let hole = LightGeometry.previewFrame(screenWidth: Double(size.width),
-                                                  screenHeight: Double(size.height),
-                                                  inset: inset)
-            let holeRect = CGRect(x: hole.x, y: hole.y, width: hole.width, height: hole.height)
-            let radius = CGFloat(LightGeometry.cornerRadius(screenWidth: Double(size.width), inset: inset))
-            let fullRect = CGRect(origin: .zero, size: size)
-            let previewRect = ringOn ? holeRect : fullRect
-            let iconColor: Color = ringOn ? Color(white: 0.08) : Color.white
+        let ringOn = controller.ringVisible
+        let ready = controller.permission == .granted && controller.engineError == nil
 
-            ZStack {
-                Color.black
-                    .accessibilityElement()
-                    .accessibilityLabel("Camera")
-                    .accessibilityIdentifier("camera.screen")
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+                .accessibilityElement()
+                .accessibilityLabel("Camera")
+                .accessibilityIdentifier("camera.screen")
 
-                if controller.permission == .granted && controller.engineError == nil {
-                    CameraPreview(engine: controller.engine)
-                        .frame(width: previewRect.width, height: previewRect.height)
-                        .clipShape(RoundedRectangle(cornerRadius: ringOn ? radius : 0, style: .continuous))
-                        .position(x: previewRect.midX, y: previewRect.midY)
+            if ready {
+                stage(ringOn: ringOn)
+                CameraControls(controller: controller, ringOn: ringOn)
+
+                if controller.showLightPanel {
+                    VStack {
+                        Spacer()
+                        LightPanelView(controller: controller)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                if ringOn {
-                    LightRingView(color: controller.lightSettings.ringColor.swiftUIColor,
-                                  hole: holeRect,
-                                  radius: radius)
-                        .transition(.opacity)
+                if controller.showUndoCard {
+                    ConfirmCard(title: "Delete the last segment?",
+                                message: "This removes the clip from this draft.",
+                                confirmTitle: "Delete",
+                                confirmIdentifier: "undo.confirm",
+                                cancelIdentifier: "undo.cancel",
+                                onConfirm: { controller.confirmUndo() },
+                                onCancel: { controller.showUndoCard = false })
                 }
 
-                if controller.permission == .granted && controller.engineError == nil {
-                    controls(iconColor: iconColor)
-                    toastView
-                } else if controller.permission == .denied {
-                    DeniedView(action: { controller.openSettings() })
-                } else if let message = controller.engineError {
-                    MessageView(text: message)
+                if controller.showDiscardCard {
+                    ConfirmCard(title: "Discard this draft?",
+                                message: "All clips in this draft will be deleted.",
+                                confirmTitle: "Discard",
+                                confirmIdentifier: "discard.confirm",
+                                cancelIdentifier: "discard.cancel",
+                                onConfirm: { controller.confirmDiscard() },
+                                onCancel: { controller.showDiscardCard = false })
                 }
+            } else if controller.permission == .denied {
+                DeniedView(action: { controller.openSettings() })
+            } else if let message = controller.engineError {
+                MessageView(text: message)
             }
-            .frame(width: size.width, height: size.height)
-            .animation(.easeInOut(duration: 0.25), value: ringOn)
         }
-        .ignoresSafeArea()
-        .background(Color.black)
+        .background(Color.black.ignoresSafeArea())
         .statusBarHidden(true)
         .preferredColorScheme(.dark)
+        .animation(.easeInOut(duration: 0.25), value: ringOn)
+        .animation(.easeInOut(duration: 0.2), value: controller.showLightPanel)
+        .animation(.easeInOut(duration: 0.15), value: controller.showUndoCard)
+        .animation(.easeInOut(duration: 0.15), value: controller.showDiscardCard)
+        .sheet(isPresented: Binding(
+            get: { controller.isInReview },
+            set: { presented in
+                if !presented {
+                    controller.returnToCamera()
+                }
+            })) {
+            ReviewPlaceholderView(controller: controller)
+        }
         .task {
             await controller.start()
         }
@@ -71,94 +82,69 @@ struct CameraScreen: View {
         }
     }
 
-    // MARK: Controls
+    // MARK: Preview and ring
 
-    private func controls(iconColor: Color) -> some View {
-        VStack {
-            HStack(alignment: .center) {
-                elapsedLabel(iconColor: iconColor)
-                Spacer()
-                segmentCountChip(iconColor: iconColor)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 58)
-
-            Spacer()
+    /// Full-screen layer (ignores the safe area): the camera preview, the ring and the touch layer.
+    private func stage(ringOn: Bool) -> some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let inset = controller.lightSettings.ringInset
+            let hole = LightGeometry.previewFrame(screenWidth: Double(size.width),
+                                                  screenHeight: Double(size.height),
+                                                  inset: inset)
+            let holeRect = CGRect(x: hole.x, y: hole.y, width: hole.width, height: hole.height)
+            let radius = CGFloat(LightGeometry.cornerRadius(screenWidth: Double(size.width), inset: inset))
+            let fullRect = CGRect(origin: .zero, size: size)
+            let previewRect = ringOn ? holeRect : fullRect
 
             ZStack {
-                RecordButton(isRecording: controller.isRecording,
-                             tint: iconColor,
-                             action: { controller.toggleRecord() })
-                HStack {
-                    lightButton(iconColor: iconColor)
-                    Spacer()
+                CameraPreview(engine: controller.engine)
+                    .frame(width: previewRect.width, height: previewRect.height)
+                    .clipShape(RoundedRectangle(cornerRadius: ringOn ? radius : 0, style: .continuous))
+                    .overlay(touchLayer)
+                    .position(x: previewRect.midX, y: previewRect.midY)
+
+                if ringOn {
+                    LightRingView(color: controller.lightSettings.ringColor.swiftUIColor,
+                                  hole: holeRect,
+                                  radius: radius)
+                        .transition(.opacity)
                 }
-                .padding(.horizontal, 32)
             }
-            .padding(.bottom, 44)
+            .frame(width: size.width, height: size.height)
         }
+        .ignoresSafeArea()
     }
 
-    private func elapsedLabel(iconColor: Color) -> some View {
-        TimelineView(.periodic(from: .now, by: 0.2)) { _ in
-            let ms = controller.machine.elapsedMs(nowMs: RecordController.monotonicMs())
-            Text(Formatting.duration(ms: ms))
-                .font(.system(size: 17, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(iconColor)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(Color.black.opacity(controller.ringVisible ? 0.0 : 0.35)))
-                .accessibilityIdentifier("camera.elapsed")
-        }
-    }
+    /// Covers exactly the preview, so tap locations are in the preview view's own coordinates.
+    private var touchLayer: some View {
+        ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture(count: 1, coordinateSpace: .local) { location in
+                    controller.lockFocus(atPreviewPoint: location)
+                }
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            if zoomAtGestureStart == nil {
+                                zoomAtGestureStart = controller.zoomFactor
+                            }
+                            controller.pinchZoom(base: zoomAtGestureStart ?? 1, scale: Double(value.magnification))
+                        }
+                        .onEnded { _ in
+                            zoomAtGestureStart = nil
+                        }
+                )
 
-    private func segmentCountChip(iconColor: Color) -> some View {
-        let count = controller.savedCount
-        return Text(count == 1 ? "1 clip" : "\(count) clips")
-            .font(.system(size: 13, weight: .medium, design: .rounded))
-            .foregroundStyle(iconColor.opacity(0.85))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(Color.black.opacity(controller.ringVisible ? 0.0 : 0.35)))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Clips saved this session")
-            .accessibilityValue("\(count)")
-            .accessibilityIdentifier("camera.segmentCount")
-    }
-
-    private func lightButton(iconColor: Color) -> some View {
-        let isOn = controller.isLightOn
-        return Button(action: { controller.toggleLight() }) {
-            Image(systemName: isOn ? "sun.max.fill" : "sun.max")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(iconColor)
-                .frame(width: 52, height: 52)
-                .background(Circle().fill(Color.black.opacity(controller.ringVisible ? 0.0 : 0.35)))
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("camera.light")
-        .accessibilityLabel("Light")
-        .accessibilityValue(isOn ? "on" : "off")
-    }
-
-    @ViewBuilder
-    private var toastView: some View {
-        if let text = controller.toast {
-            VStack {
-                Spacer()
-                Text(text)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Capsule().fill(Color.black.opacity(0.78)))
-                    .accessibilityIdentifier("camera.toast")
-                    .padding(.bottom, 160)
+            if let point = controller.focusPoint {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.yellow, lineWidth: 2)
+                    .frame(width: 74, height: 74)
+                    .position(x: point.x, y: point.y)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
             }
-            .transition(.opacity)
-            .allowsHitTesting(false)
         }
     }
 }

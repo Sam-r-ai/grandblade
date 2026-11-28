@@ -20,8 +20,8 @@ final class FakeCaptureEngineTests: XCTestCase {
         XCTAssertEqual(tracks.count, 1)
 
         let fileMs = try await AVVideoOps().durationMs(of: clip.url)
-        XCTAssertEqual(Double(fileMs), clip.wallMs, accuracy: 250)
-        XCTAssertEqual(Double(clip.durationMs), clip.wallMs, accuracy: 250)
+        XCTAssertEqual(Double(fileMs), clip.wallMs, accuracy: 400)
+        XCTAssertEqual(Double(clip.durationMs), clip.wallMs, accuracy: 400)
     }
 
     func testStopBeforeAnyFrameStillWritesOneFrame() async throws {

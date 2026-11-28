@@ -1,9 +1,17 @@
 import SwiftUI
+import SwiftData
+import GrandBladeCore
 
 enum AppEnvironment {
     /// True when launched by the UI tests (`-uitest`).
     static var isUITest: Bool {
         return ProcessInfo.processInfo.arguments.contains("-uitest")
+    }
+
+    /// True on the first launch of a UI test (`-uitest -uitest-reset`).
+    static var isUITestReset: Bool {
+        let args = ProcessInfo.processInfo.arguments
+        return args.contains("-uitest") && args.contains("-uitest-reset")
     }
 
     /// The simulator and UI tests have no camera, so they use the synthetic engine.
@@ -13,6 +21,46 @@ enum AppEnvironment {
         #else
         return isUITest
         #endif
+    }
+
+    static var documentsURL: URL {
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    static var applicationSupportURL: URL {
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static var uitestStoreURL: URL {
+        return applicationSupportURL.appendingPathComponent("uitest.store")
+    }
+
+    /// `-uitest-reset`: wipe the UI-test store, every project folder and the light settings.
+    /// Must run BEFORE the model container is created.
+    static func resetUITestStateIfRequested() {
+        guard isUITestReset else { return }
+        let manager = FileManager.default
+        let base = uitestStoreURL
+        for suffix in ["", "-shm", "-wal"] {
+            let file = URL(fileURLWithPath: base.path + suffix)
+            try? manager.removeItem(at: file)
+        }
+        let projects = documentsURL.appendingPathComponent(ProjectFiles.projectsFolderName, isDirectory: true)
+        try? manager.removeItem(at: projects)
+        LightSettingsStore().reset()
+    }
+
+    static func makeContainer() -> ModelContainer {
+        do {
+            if isUITest {
+                return try Persistence.makeContainer(at: uitestStoreURL)
+            }
+            return try Persistence.makeDefaultContainer()
+        } catch {
+            fatalError("Could not open the project database: \(error)")
+        }
     }
 
     @MainActor
@@ -30,30 +78,35 @@ enum AppEnvironment {
         return PhotoLibrarySaver()
     }
 
-    static func makeLightStore() -> LightSettingsStore {
-        let store = LightSettingsStore()
-        if isUITest {
-            store.reset()
-        }
-        return store
-    }
-
     @MainActor
-    static func makeController() -> RecordController {
+    static func makeController(container: ModelContainer) -> RecordController {
+        let projects = ProjectStore(context: container.mainContext, documentsURL: documentsURL)
         return RecordController(engine: makeEngine(),
                                 photoSaver: makePhotoSaver(),
-                                store: makeLightStore(),
+                                lightStore: LightSettingsStore(),
                                 brightness: BrightnessController(screen: LiveScreenBrightness()),
-                                documentsURL: nil,
+                                projects: projects,
                                 skipPermissions: usesFakeEngine)
     }
 }
 
 @main
+@MainActor
 struct GrandBladeApp: App {
+    private let container: ModelContainer
+    @State private var controller: RecordController
+
+    init() {
+        AppEnvironment.resetUITestStateIfRequested()
+        let container = AppEnvironment.makeContainer()
+        self.container = container
+        _controller = State(initialValue: AppEnvironment.makeController(container: container))
+    }
+
     var body: some Scene {
         WindowGroup {
-            CameraScreen()
+            CameraScreen(controller: controller)
         }
+        .modelContainer(container)
     }
 }

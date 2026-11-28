@@ -22,9 +22,11 @@ struct LightSettingsStore {
     func save(_ settings: LightSettings) {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         defaults.set(data, forKey: LightSettingsStore.key)
+        defaults.synchronize()
     }
 
     func reset() {
         defaults.removeObject(forKey: LightSettingsStore.key)
+        defaults.synchronize()
     }
 }

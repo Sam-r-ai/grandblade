@@ -7,6 +7,8 @@ import GrandBladeCore
 final class FakePreviewView: UIView {
     private var displayLink: CADisplayLink?
     private var hue: CGFloat = 0.6
+    private var hueBase: CGFloat = 0.6
+    private var wobble: CGFloat = 0
     private let label = UILabel()
 
     override init(frame: CGRect) {
@@ -46,9 +48,18 @@ final class FakePreviewView: UIView {
         }
     }
 
+    /// The front camera drifts through blues, the back camera through oranges and reds.
+    func apply(position: CameraPosition) {
+        hueBase = (position == .front) ? 0.6 : 0.04
+        label.text = (position == .front) ? "Simulator camera" : "Simulator camera · back"
+        hue = hueBase
+        backgroundColor = UIColor(hue: hue, saturation: 0.55, brightness: 0.55, alpha: 1)
+    }
+
     @objc private func tick() {
-        hue += 0.002
-        if hue > 1 { hue -= 1 }
+        wobble += 0.01
+        hue = hueBase + 0.08 * sin(wobble)
+        if hue < 0 { hue += 1 }
         backgroundColor = UIColor(hue: hue, saturation: 0.55, brightness: 0.55, alpha: 1)
     }
 }
@@ -242,7 +253,8 @@ final class FakeCaptureEngine: CaptureEngine {
     private(set) var isRecording = false
     let zoomRange: ClosedRange<Double> = 1...5
     let exposureBiasRange: ClosedRange<Double> = -2...2
-    let hasTorch = false
+    private(set) var zoom: Double = 1
+    var hasTorch: Bool { position == .back }
 
     private var previewView: FakePreviewView?
     private var writer: FakeSegmentWriter?
@@ -260,6 +272,7 @@ final class FakeCaptureEngine: CaptureEngine {
 
     func configure(position: CameraPosition) async throws {
         self.position = position
+        previewView?.apply(position: position)
     }
 
     func start() {
@@ -288,6 +301,7 @@ final class FakeCaptureEngine: CaptureEngine {
             return existing
         }
         let view = FakePreviewView()
+        view.apply(position: position)
         previewView = view
         return view
     }
@@ -325,10 +339,14 @@ final class FakeCaptureEngine: CaptureEngine {
 
     func flip() async throws -> CameraPosition {
         position = position.flipped
+        zoom = 1
+        previewView?.apply(position: position)
         return position
     }
 
-    func setZoom(_ factor: Double) {}
+    func setZoom(_ factor: Double) {
+        zoom = factor
+    }
 
     func setTorch(_ on: Bool) {}
 
