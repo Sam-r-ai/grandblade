@@ -78,7 +78,11 @@ struct AVVideoOps: VideoOps {
     func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem {
         let built = try await buildComposition(clips, forExport: false)
         let item = AVPlayerItem(asset: built.composition)
-        item.videoComposition = built.videoComposition
+        // D27: with one shared transform the track carries it and no video composition is used;
+        // only mixed transforms or sizes fall back to the hand-built composition.
+        if built.uniformTransform == nil {
+            item.videoComposition = built.videoComposition
+        }
         return item
     }
 
@@ -87,7 +91,8 @@ struct AVVideoOps: VideoOps {
     /// The BT.709 color properties are set only for the export file; the preview item leaves them
     /// unset so the player picks its own pipeline. Internal so unit tests can inspect the result.
     func buildComposition(_ clips: [ClipRange], forExport: Bool) async throws -> (composition: AVMutableComposition,
-                                                                                   videoComposition: AVMutableVideoComposition) {
+                                                                                   videoComposition: AVMutableVideoComposition,
+                                                                                   uniformTransform: CGAffineTransform?) {
         guard !clips.isEmpty else { throw VideoOpsError.invalidRange }
 
         let composition = AVMutableComposition()
@@ -98,6 +103,8 @@ struct AVVideoOps: VideoOps {
         var audioTrack: AVMutableCompositionTrack?
 
         var cursor = CMTime.zero
+        var shared: (transform: CGAffineTransform, size: CGSize)?
+        var uniform = true
         var instructions: [AVMutableVideoCompositionInstruction] = []
         let target = CGSize(width: AVVideoOps.renderWidth, height: AVVideoOps.renderHeight)
 
@@ -132,6 +139,11 @@ struct AVVideoOps: VideoOps {
 
             let preferred = try await source.load(.preferredTransform)
             let natural = try await source.load(.naturalSize)
+            if let known = shared {
+                if known.transform != preferred || known.size != natural { uniform = false }
+            } else {
+                shared = (preferred, natural)
+            }
             let transform = AVVideoOps.aspectFillTransform(preferred: preferred, naturalSize: natural, target: target)
 
             let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
@@ -154,7 +166,14 @@ struct AVVideoOps: VideoOps {
             videoComposition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
             videoComposition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
         }
-        return (composition, videoComposition)
+        var uniformTransform: CGAffineTransform?
+        if uniform, let known = shared {
+            uniformTransform = known.transform
+            if !forExport {
+                videoTrack.preferredTransform = known.transform
+            }
+        }
+        return (composition, videoComposition, uniformTransform)
     }
 
     /// Source track's preferredTransform, then an aspect-fill scale and centering into `target`.
