@@ -79,6 +79,8 @@ jobs:
             done
           fi
           UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")"
+          # GitHub prints every GITHUB_ENV variable at the top of each later step: mask the UUID.
+          echo "::add-mask::$UUID"
           NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")"
           for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
             mkdir -p "$dir"
@@ -86,7 +88,7 @@ jobs:
           done
           echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
           echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
-          echo "Installed profile: $NAME ($UUID)"
+          echo "Installed profile: $NAME"
           rm -f "$RUNNER_TEMP/profile.plist" "$RUNNER_TEMP/profile.mobileprovision"
 
       - name: Create temporary keychain and import certificate

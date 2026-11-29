@@ -94,6 +94,10 @@ one transform, which is always true on device (D27); export is unchanged.
 - Release logs are public, so `release.yml` masks the account holder's name and identity strings,
   keeps build logs on the runner and uploads no log artifact. Both release logs were scanned:
   no IDs, name or email in them.
+- Build 3 (M2) uploaded by release run 46219349251. Its log was scanned the same way: no key,
+  issuer, team or certificate ID, no name or email. The provisioning profile's UUID was printed in
+  every step's env header (it is also inside every TestFlight build, so low risk); `release.yml`
+  now masks it.
 
 ## Device results, build 2 (2026-11-28)
 
