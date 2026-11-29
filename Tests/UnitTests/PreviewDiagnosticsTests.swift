@@ -48,7 +48,7 @@ final class PreviewDiagnosticsTests: XCTestCase {
         for instruction in built.videoComposition.instructions {
             coverage += "[\(instruction.timeRange.start.seconds)-\(CMTimeRangeGetEnd(instruction.timeRange).seconds)] "
         }
-        let valid = built.videoComposition.isValid(for: built.composition,
+        let valid = try await built.videoComposition.isValid(for: built.composition,
                                                    timeRange: CMTimeRange(start: .zero, duration: total),
                                                    validationDelegate: nil)
         print("PREVIEWDIAG layout: compositionDuration=\(total.seconds) instructions=\(coverage) isValid=\(valid) trackIDs=\(built.composition.tracks.map { $0.trackID })")

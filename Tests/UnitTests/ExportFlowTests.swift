@@ -257,9 +257,9 @@ final class ExportFlowTests: XCTestCase {
     func testLowFreeSpaceRefusesTheExport() async throws {
         let space = FreeSpaceBox()
         let parts = try makeParts(freeBytes: { space.bytes })
+        let controller = parts.controller
         try await recordAndFinish(controller, clips: 1)
         space.bytes = 100_000_000
-        try await recordAndFinish(controller, clips: 1)
         controller.startExport()
         XCTAssertEqual(controller.machine.phase, .review)
         XCTAssertEqual(controller.toast, "Not enough free space to export.")
