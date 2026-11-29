@@ -81,6 +81,6 @@ final class VideoOpsExportTests: XCTestCase {
         let item = try await ops.makePlayerItem(ranges)
         let seconds = try await item.asset.load(.duration).seconds
         XCTAssertEqual(seconds * 1000, Double((firstMs - 200) + (secondMs - 400)), accuracy: 150)
-        XCTAssertNotNil(item.videoComposition)
+        XCTAssertNil(item.videoComposition, "D27: clips sharing one transform play without a video composition")
     }
 }
