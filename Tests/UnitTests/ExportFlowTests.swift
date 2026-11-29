@@ -255,8 +255,10 @@ final class ExportFlowTests: XCTestCase {
     }
 
     func testLowFreeSpaceRefusesTheExport() async throws {
-        let parts = try makeParts(freeBytes: { 100_000_000 })
-        let controller = parts.controller
+        let space = FreeSpaceBox()
+        let parts = try makeParts(freeBytes: { space.bytes })
+        try await recordAndFinish(controller, clips: 1)
+        space.bytes = 100_000_000
         try await recordAndFinish(controller, clips: 1)
         controller.startExport()
         XCTAssertEqual(controller.machine.phase, .review)
@@ -341,4 +343,9 @@ private struct ZeroLengthOps: VideoOps {
     func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem {
         try await real.makePlayerItem(clips)
     }
+}
+
+/// Lets a test change the free space the controller sees after recording.
+private final class FreeSpaceBox {
+    var bytes: Int64 = 50_000_000_000
 }
