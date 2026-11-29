@@ -56,34 +56,44 @@ struct CameraScreen: View {
     /// The camera itself: preview, controls and the cards that belong to it.
     private func cameraLayers(ringOn: Bool, ready: Bool) -> some View {
         ZStack {
-            Color.black
-                .ignoresSafeArea()
-                .accessibilityElement()
-                .accessibilityLabel("Camera")
-                .accessibilityIdentifier("camera.screen")
+            // While Review or Library is up, nothing of the camera stays in the accessibility tree
+            // (the preview below keeps its place so the session can restart quickly).
+            if controller.coverUp {
+                Color.black
+                    .ignoresSafeArea()
+            } else {
+                Color.black
+                    .ignoresSafeArea()
+                    .accessibilityElement()
+                    .accessibilityLabel("Camera")
+                    .accessibilityIdentifier("camera.screen")
+            }
 
             if ready {
                 stage(ringOn: ringOn)
-                CameraControls(controller: controller, ringOn: ringOn)
 
-                if controller.showLightPanel {
-                    VStack(spacing: 0) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { controller.showLightPanel = false }
-                        LightPanelView(controller: controller)
+                if !controller.coverUp {
+                    CameraControls(controller: controller, ringOn: ringOn)
+
+                    if controller.showLightPanel {
+                        VStack(spacing: 0) {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture { controller.showLightPanel = false }
+                            LightPanelView(controller: controller)
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
 
-                if controller.showUndoCard {
-                    ConfirmCard(title: "Delete the last segment?",
-                                message: "This removes the clip from this draft.",
-                                confirmTitle: "Delete",
-                                confirmIdentifier: "undo.confirm",
-                                cancelIdentifier: "undo.cancel",
-                                onConfirm: { controller.confirmUndo() },
-                                onCancel: { controller.showUndoCard = false })
+                    if controller.showUndoCard {
+                        ConfirmCard(title: "Delete the last segment?",
+                                    message: "This removes the clip from this draft.",
+                                    confirmTitle: "Delete",
+                                    confirmIdentifier: "undo.confirm",
+                                    cancelIdentifier: "undo.cancel",
+                                    onConfirm: { controller.confirmUndo() },
+                                    onCancel: { controller.showUndoCard = false })
+                    }
                 }
             } else if controller.permission == .denied {
                 DeniedView(action: { controller.openSettings() })
