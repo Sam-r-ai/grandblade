@@ -116,7 +116,8 @@ final class RecordController {
          storageCheckInterval: TimeInterval = 5,
          videoOps: any VideoOps = AVVideoOps(),
          exportDefaults: UserDefaults = .standard,
-         audio: any AudioRouting = FakeAudioRouting()) {
+         audio: (any AudioRouting)? = nil) {
+        let audio: any AudioRouting = audio ?? FakeAudioRouting()
         self.audio = audio
         self.videoOps = videoOps
         self.exportDefaults = exportDefaults
