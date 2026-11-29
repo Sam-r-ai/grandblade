@@ -215,7 +215,7 @@ final class ExportFlowTests: XCTestCase {
                        [originals[1].fileName, originals[2].fileName, originals[0].fileName])
 
         let built = try await AVVideoOps().buildComposition(controller.clipRanges(), forExport: false)
-        let segments = built.composition.tracks(withMediaType: .video)[0].segments
+        let segments = try XCTUnwrap(built.composition.tracks(withMediaType: .video)[0].segments)
         XCTAssertEqual(segments.count, spans.count)
         var cursor = 0.0
         for (segment, span) in zip(segments, spans) {
