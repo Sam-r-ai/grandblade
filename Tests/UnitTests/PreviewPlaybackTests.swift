@@ -17,7 +17,8 @@ final class PreviewPlaybackTests: XCTestCase {
         let item = try await ops.makePlayerItem(ranges)
         XCTAssertNil(item.videoComposition)
 
-        let sourceTrack = try XCTUnwrap(try await AVURLAsset(url: first.url).loadTracks(withMediaType: .video).first)
+        let sourceTracks = try await AVURLAsset(url: first.url).loadTracks(withMediaType: .video)
+        let sourceTrack = try XCTUnwrap(sourceTracks.first)
         let sourceTransform = try await sourceTrack.load(.preferredTransform)
         let tracks = try await item.asset.loadTracks(withMediaType: .video)
         let track = try XCTUnwrap(tracks.first)
