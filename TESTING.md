@@ -39,3 +39,21 @@ sheet with the real editor and one-file export.)
 | M1.7 | Interruptions | While recording, pull down Control Center and close it: the take keeps going. While recording, receive a call (or lock the phone, or swipe home): the segment so far is kept, and the app is paused, not recording, when you come back. |
 | M1.8 | Timer and zoom | The 3 s and 10 s countdowns start recording on zero. Pinch zoom and the zoom button work while recording. |
 | M1.9 | Light panel | Long-press the light button. Brightness, warmth and ring size sliders and the color swatches change the ring live. Close and reopen the app: every setting is remembered. |
+
+## M2 Edit, export, library
+
+To let Claude check an exported video's format, AirDrop or copy it to the PC (as you did with
+the first clip); Claude measures it there and nothing is uploaded anywhere.
+
+| # | Check | Pass when |
+|---|---|---|
+| M2.1 | Long export in sync | Record about 5 minutes in several segments. Clap on camera at the start of the first and the last segment. Tap Done, then Export. The video plays in Photos and the clap sound lines up with your hands at the start and at the end. |
+| M2.2 | Deleted clip is gone | In Review, delete one clip before exporting. It is not in the exported video. |
+| M2.3 | Trim | Trim the start and end of one clip. The exported video starts and ends that clip where you set. |
+| M2.4 | Reorder | Drag a clip to a new place (or use Move earlier / later). The export plays the clips in the new order. |
+| M2.5 | Export details | Send the exported video to the PC: Claude confirms H.264, SDR, 1080x1920, 30 fps. |
+| M2.6 | Progress and cancel | The export shows progress; Cancel stops it and leaves you in Review with every clip intact. |
+| M2.7 | Library | Close (X) on the camera opens the Library. The video is under Finished with its thumbnail, length, date and size; the draft tab is empty. Rename it, share it, save it to Photos, then delete it. |
+| M2.8 | Resume a draft | Record a segment, open the Library, then reopen the draft from Drafts: the camera has that segment and you can keep recording. |
+| M2.9 | Files app | Files > On My iPhone > Grand Blade > projects shows the project folder with `export.mp4` in it. |
+| M2.10 | Storage and cleanup | The Library shows free space and what Grand Blade uses. "Clean up raw clips" frees space and the finished video still plays. |

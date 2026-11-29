@@ -23,6 +23,11 @@ change this file in the same commit and say why in `PROGRESS.md`.
 | D13 | Free space is re-checked every 5 s while recording; under 500 MB the take is stopped and kept (`RecorderMachine.storageChecked`). | The plan blocks recording under 500 MB; checking only at the start let a long take fill the phone. |
 | D14 | Only `.background` (plus capture-session interruptions) ends a take; `.inactive` (Control Center, banners, app-switcher peek) only restores brightness. | The plan lists call, lock and background. The session keeps running while inactive, so stopping there lost takes for nothing. |
 | D15 | HDR video is switched off on the device (`automaticallyAdjustsVideoHDREnabled = false`, `isVideoHDREnabled = false`); `movieFragmentInterval` is 2 s; finishing a segment runs inside a background task. | SDR output as the plan requires; a force-quit loses at most ~2 s of a take; a lock mid-take still finalizes the file. |
+| D16 | Save to Photos after export is ON by default (`UserDefaults` key `export.autoSaveToPhotos`); the Settings toggle arrives in M3. | A creator expects the finished video in Photos; the plan makes it a toggle, and M2 has no Settings screen yet. |
+| D17 | Camera stays the home screen. Review and Library are full-screen covers over it; the capture session stops while a cover is up and restarts on return. `camera.close` now opens the Library (the draft is kept); deleting a draft moves to the Library. | Matches "after onboarding the app opens straight into Camera"; no camera running unseen behind other screens. |
+| D18 | Export always re-encodes through an `AVMutableVideoComposition` (1080x1920, 30 fps, BT.709 color properties, H.264 via `AVAssetExportPreset1920x1080`), never passthrough. Audio and video of each clip are inserted with one shared time range (timescale 600), so the two tracks cannot drift apart over many clips. Raw clips stay until the user runs cleanup. | Frame-accurate trims, uniform SDR output for any editor, audio in sync on long videos (the M2 check). |
+| D19 | Reorder by dragging in the clip strip, plus Move earlier / Move later buttons for the selected clip. Trim with two sliders (start, end) over the clip's filmstrip. | Drag is what the plan asks; the buttons and sliders keep it accessible and drivable by UI tests. |
+| D20 | The fake capture engine also writes an AAC tone track. | Lets simulator tests check that merged audio and video come out the same length (the sync proxy CI can run). |
 
 ## Module boundary
 
@@ -127,6 +132,7 @@ public enum RecorderEffect: Equatable, Sendable {
     case discardedTooShort(fileName: String, durationMs: Int)
     case beginExport
     case cancelExport
+    case updateSegment(SegmentInfo)        // M2: persist a changed order or trim
 }
 
 public struct RecorderMachine: Equatable, Sendable {
@@ -171,6 +177,46 @@ public struct RecorderMachine: Equatable, Sendable {
     public mutating func exportFinished()
     public mutating func exportFailed()
     public mutating func cancelExport() -> [RecorderEffect]
+
+    // M2 review-phase edits (only in .review; anything else returns [] and changes nothing)
+    public mutating func moveSegment(fromIndex: Int, toIndex: Int) -> [RecorderEffect]
+    public mutating func trimSegment(id: UUID, startMs: Int, endMs: Int) -> [RecorderEffect]
+    public mutating func deleteSegment(id: UUID) -> [RecorderEffect]
+}
+```
+M2 edit rules:
+- `moveSegment`: either index out of range, or equal -> `[]`. Otherwise move, renumber `order`
+  0..n-1, and emit `.updateSegment` for every segment whose `order` changed, in the new order.
+- `trimSegment`: unknown id -> `[]`. Clamp with `TrimMath.clamp`; if nothing changed -> `[]`;
+  else `[.updateSegment(updated)]`.
+- `deleteSegment`: unknown id -> `[]`. Remove it -> `[.removeSegment(id), .deleteFile(name)]`
+  followed by `.updateSegment` for each segment whose `order` was renumbered. If no segments are
+  left, phase becomes `.idle`.
+
+### Editing.swift (M2)
+```swift
+public enum TrimMath {
+    /// start in 0...(duration - minimumMs), end in (start + minimumMs)...duration.
+    /// If durationMs < minimumMs, returns (0, max(0, durationMs)).
+    public static func clamp(startMs: Int, endMs: Int, durationMs: Int,
+                             minimumMs: Int = RecorderMachine.minimumSegmentMs) -> (startMs: Int, endMs: Int)
+}
+
+public struct ClipSpan: Equatable, Sendable {
+    public var fileName: String; public var startMs: Int; public var endMs: Int
+    public init(fileName: String, startMs: Int, endMs: Int)
+    public var durationMs: Int { get }   // max(0, endMs - startMs)
+}
+
+public enum ExportPlan {
+    /// Segments sorted by order, each as its trimmed span; spans with durationMs <= 0 are skipped.
+    public static func spans(for segments: [SegmentInfo]) -> [ClipSpan]
+    public static func totalMs(for segments: [SegmentInfo]) -> Int
+}
+
+public enum CleanupPolicy {
+    /// Raw clips may be removed only from a finished project whose export file exists.
+    public static func canRemoveRawClips(status: ProjectStatus, exportExists: Bool) -> Bool
 }
 ```
 Transition rules (tests must cover every line):
@@ -412,6 +458,8 @@ protocol VideoOps {
     func merge(_ clips: [ClipRange], to output: URL, progress: @escaping (Double) -> Void) async throws
     func extractAudio(from url: URL, to output: URL) async throws          // .m4a
     func thumbnail(of url: URL, atMs: Int, to output: URL, maxDimension: Int) async throws  // JPEG
+    /// M2: the same composition merge() exports, as a playable item for "play all".
+    func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem
 }
 ```
 `AVVideoOps`: `AVMutableComposition` + `AVMutableVideoComposition` with one layer instruction per
@@ -436,7 +484,7 @@ audio track are allowed (silence for that span).
 | `camera.zoom` | Zoom button (M1); value like `"1x"` |
 | `camera.undo` | Undo last segment (M1) |
 | `camera.done` | Done (M1) |
-| `camera.close` | Close (M1) |
+| `camera.close` | Opens the Library; the draft is kept (M2, D17). Always enabled. |
 | `camera.elapsed` | Elapsed time label |
 | `camera.segmentCount` | Label whose value is the number of saved segments, e.g. `"3"` |
 | `camera.segmentBar` | Segmented progress bar (M1) |
@@ -448,14 +496,32 @@ audio track are allowed (silence for that span).
 | `discard.confirm`, `discard.cancel` | Buttons in the in-view "discard draft" card opened by `camera.close` (M1) |
 | `camera.focusLock` | Focus/exposure lock chip, shown while locked; tap to unlock (M1) |
 | `camera.exposure` | Exposure bias slider, shown while locked (M1) |
-| `review.screen`, `review.back`, `review.saveAll` | M1 placeholder review sheet: root, back to camera, save clips to Photos |
+| `review.screen`, `review.back` | M2 Review (full-screen): root; back to Camera with the draft intact. (`review.saveAll` is removed with the M1 placeholder.) |
 | `light.close` | Close button of the light panel (M1) |
 | `light.panel` | Light panel sheet (M1) |
 | `light.brightness`, `light.warmth`, `light.ringSize` | Light panel sliders (M1) |
 | `light.power` | Light on/off toggle in the panel (M1) |
 | `light.swatch.<id>` | Swatch buttons, e.g. `light.swatch.rose` (M1) |
 | `camera.openSettings` | "Open Settings" button on the permission-denied screen |
-| `review.toast` | Status message inside the M1 review sheet (e.g. "Saved 2 clips to Photos") |
+| `review.toast` | Status message inside Review |
+| `review.player`, `review.playAll` | M2: player area; play-all-in-order toggle (value `"playing"` / `"paused"`) |
+| `review.clip.<i>` | M2: clip thumbnail at 0-based position `i` in the strip; value = trimmed length, e.g. `"0:03"`; selected one has the `.isSelected` trait |
+| `review.moveEarlier`, `review.moveLater`, `review.trim`, `review.deleteClip` | M2: actions for the selected clip |
+| `review.deleteConfirm`, `review.deleteCancel` | M2: in-view card confirming a clip delete |
+| `review.total` | M2: label whose value is the total trimmed length, e.g. `"0:07"` |
+| `review.export` | M2: Export button |
+| `trim.sheet`, `trim.start`, `trim.end`, `trim.value`, `trim.done` | M2: trim card; start/end sliders (normalized over the clip); label like `"0:00.5 – 0:03.0"`; done |
+| `export.progress`, `export.cancel` | M2: export progress (value = percent, e.g. `"42%"`); cancel |
+| `export.done`, `export.savedBadge`, `export.share`, `export.library`, `export.newVideo` | M2: finished state; "Saved to Photos" badge; share; open Library; start a new video |
+| `library.screen`, `library.close`, `library.newVideo` | M2: Library root; back to Camera; new video (fresh draft in Camera) |
+| `library.tab.drafts`, `library.tab.finished` | M2: tabs (selected one has `.isSelected`) |
+| `library.item.<i>`, `library.item.<i>.more` | M2: row `i` in the visible tab (value = length, e.g. `"0:07"`); its "…" button |
+| `library.empty` | M2: empty-state text of the visible tab |
+| `library.storage` | M2: storage meter; value like `"12.3 GB free, Grand Blade uses 210 MB"` |
+| `library.cleanup`, `cleanup.confirm`, `cleanup.cancel` | M2: remove raw clips of finished videos (value = reclaimable size); confirmation card |
+| `item.open`, `item.rename`, `item.save`, `item.share`, `item.delete` | M2: actions card for one Library item (save/share only for finished videos) |
+| `rename.field`, `rename.save`, `delete.confirm`, `delete.cancel` | M2: rename card; delete confirmation card |
+| `video.screen`, `video.close` | M2: full-screen player for a finished video |
 
 ### Files on the phone
 `Documents/projects/<projectId>/` holds `seg_<n>.mov`, `export.mp4`, `thumb.jpg`,
