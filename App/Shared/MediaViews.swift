@@ -25,7 +25,7 @@ final class PlayerLayerUIView: UIView {
     private var readyObservation: NSKeyValueObservation?
 
     func observeReadiness() {
-        readyObservation = playerLayer.observe(.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+        readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             let ready = layer.isReadyForDisplay
             DispatchQueue.main.async { self?.onReadyForDisplay?(ready) }
         }
