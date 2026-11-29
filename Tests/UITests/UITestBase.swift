@@ -1,3 +1,5 @@
+import XCTest
+
 @MainActor
 class UITestBase: XCTestCase {
     var app: XCUIApplication!
