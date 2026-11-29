@@ -1,20 +1,21 @@
 # Progress
 
-Last updated 2026-11-27. Read this first in every session; update it at the end of every session.
+Last updated 2026-11-28. Read this first in every session; update it at the end of every session.
 
 ## Where things stand
 
-**M0 Pipeline and M1 Recorder are built and green on the simulator.** Nothing has run on a real
-iPhone yet: that needs the Apple Developer Program enrollment (see "Waiting on the owner").
-Per the plan, the next milestone (M2) starts only after the owner's on-device results.
+**M0, M1 and M2 (Edit, export, library) are built and green on the simulator.** Build 2 (M0+M1)
+is on TestFlight and partly checked on the owner's iPhone (see "Device results"). The owner asked
+for M2 to start while finishing the M1 checks; build 3 carries M2 and waits on TESTING.md
+M2.1-M2.12 plus the remaining M0/M1 rows.
 
-Latest green CI: https://github.com/Sam-r-ai/grandblade/actions/runs/46122128163 (about 10 min).
+Latest green CI: https://github.com/Sam-r-ai/grandblade/actions/runs/46218013321 (no retries needed).
 
 | Suite | Where | Result |
 |---|---|---|
-| GrandBladeCore (97 XCTest cases) | Windows (`scripts\swift-core.ps1`) and macOS CI | pass |
-| App unit tests (29) | iOS simulator, CI | pass |
-| UI tests (8, with screenshots) | iOS simulator, CI | pass |
+| GrandBladeCore (125 XCTest cases) | Windows (`scripts\swift-core.ps1`) and macOS CI | pass |
+| App unit tests (60) | iOS simulator, CI | pass |
+| UI tests (13, with screenshots) | iOS simulator, CI | pass |
 
 ## Built
 
@@ -42,9 +43,24 @@ Latest green CI: https://github.com/Sam-r-ai/grandblade/actions/runs/46122128163
 - Interruptions: background or a capture-session interruption stops and keeps the take (inside a
   background task); Control Center / banners no longer end a take. A stop can never be lost
   (watchdog). Free space re-checked every 5 s while recording; under 500 MB the take stops.
-- Placeholder review sheet (Done): segment list and "Save to Photos" until M2's real editor.
+- (Build 2 only) a placeholder review sheet with "Save to Photos"; M2 replaced it.
 
-Decisions taken on top of the plan are D1-D15 in `docs/ARCHITECTURE.md`.
+**M2**
+- Core: `moveSegment` / `trimSegment` / `deleteSegment` in the review phase (renumbering, delete
+  last -> idle), `TrimMath`, `ExportPlan`, `CleanupPolicy`, `ExportSpacePolicy`, `ProjectTitle`.
+- Review: a preview of all clips in order with trims applied, a clip strip with thumbnails, drag
+  reorder plus Move earlier/later, a trim card (two sliders, filmstrip), delete with confirmation.
+- Export: one 1080x1920 30 fps H.264 MP4 through a video composition (D18), progress and cancel,
+  written to `export.tmp.mp4` and moved into place only after success, free-space check first,
+  stops cleanly back to Review if the app leaves the screen (D24), auto-saved to Photos (D16).
+- Playback uses its own audio session category and restores the capture one afterwards (D23).
+- Library: storage meter, Drafts/Finished tabs, rows with thumbnail/length/date/size/badges,
+  play, rename (with clear button), share, save to Photos, delete, reopen a draft, raw-clip
+  cleanup that keeps `export.mp4`. Summaries computed once per reload, off the main thread.
+- Multi-project store; the draft you were in reopens after a kill (`project.currentId`, D25).
+- Camera X opens the Library; Review and Library are in-tree layers with the session stopped (D21).
+
+Decisions taken on top of the plan are D1-D27 in `docs/ARCHITECTURE.md`.
 
 ## How it was built (2026-11-27)
 
@@ -53,6 +69,20 @@ parallel, a Sonnet fixer got M0 green in two commits, a Sonnet builder did M1, t
 Sonnet reviewers (device correctness; spec, tests and CI) found 28 issues, and a fixer
 landed the 21 accepted ones. One reviewer refuted the lead's diagnosis of slow UI tests: the
 stall was runner contention, not the fake engine, so the fake engine was left alone.
+
+## How M2 was built (2026-11-28)
+
+A Sonnet builder did core then app (green after one retry absorbed two host-load flakes). Two
+independent Sonnet reviewers (device correctness; spec, tests and UX) found 23 issues, all
+accepted; a Sonnet fixer landed them. Main ones: export died with a vague error when the phone
+locked; previews had no audio session (silent switch would mute them); export wrote straight to
+`export.mp4`; audio was inserted without its own start offset; the Library rescanned every
+folder 3-4 times per reload on the main thread; tests never checked export order or format.
+
+The Review preview was black on the simulator. A diagnostic test ran five variants: any player
+item carrying a video composition (hand-built or Apple's own) never displayed, while the bare
+composition did in 0.2 s. The preview now plays without a video composition when every clip shares
+one transform, which is always true on device (D27); export is unchanged.
 
 ## TestFlight (2026-11-28)
 
@@ -88,6 +118,9 @@ timer and zoom (M1.8), light panel (M1.9). No bugs found so far.
 
 ## Known risks (device-only, watch these in TESTING.md)
 
+- M2: lip sync on a real 5-minute export (M2.1), export format on device (M2.5), that restoring
+  the capture audio session after a preview leaves recording audio and external mics intact
+  (M2.11), the background-export stop (M2.12), drag-reorder feel, Photos prompt timing.
 - HDR-off held on the owner's iPhone; other models may expose different formats.
 - Focus/exposure lock polls `isAdjustingFocus`/`isAdjustingExposure` (M1.6).
 - Stop watchdog, background-task finalize and media-services restart cannot be triggered on the
@@ -105,6 +138,11 @@ timer and zoom (M1.8), light panel (M1.9). No bugs found so far.
 - `docs/PLAN.md` is public in this repo as written; trim it if any of its personal context
   should not be public.
 
+- No Dynamic Type: fonts are fixed sizes and the clip cells are fixed (M3 covers accessibility).
+- The fake engine cannot make a clip whose audio starts after its video, so the audio-offset fix
+  (insert at the audio's own start) has no automated test.
+
 ## Next
 
-M2 (Edit, export, library), after the owner's M0/M1 device results.
+Owner runs TESTING.md M2.1-M2.12 on build 3 and the remaining M0/M1 rows. M3 (Public beta:
+onboarding, settings, privacy link, icon, accessibility, store listing) starts after those results.

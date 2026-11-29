@@ -7,9 +7,9 @@ something looks wrong).
 
 Before you start: note your iPhone model and iOS version (Settings > General > About).
 
-The first TestFlight build contains M0 and M1 together, so clips are kept in a draft: to put
-one in Photos, tap **Done**, then **Save to Photos** on the review sheet. (M2 replaces that
-sheet with the real editor and one-file export.)
+From build 3 on, clips go through the editor: tap **Done** to open Review, then **Export**. The
+export is one video and is saved to Photos automatically. (Build 2 had a simple "Save to Photos"
+sheet instead; the M0 and M1 checks below work the same way with either.)
 
 ## M0 Pipeline
 
@@ -17,8 +17,8 @@ sheet with the real editor and one-file export.)
 |---|---|---|
 | M0.1 | Install | The build shows up in TestFlight, installs, and opens straight into the camera. |
 | M0.2 | Permissions | The app asks for camera and microphone the first time the camera opens. After you allow both, you see yourself. |
-| M0.3 | Not mirrored | Wear a shirt with text (or hold up a page with writing). Record a few seconds, tap Done, tap Save to Photos. In the Photos app the text in the clip reads correctly, left to right. |
-| M0.4 | Saved to Photos | The first save asks permission to add to Photos, then says the clips were saved. The clip plays in Photos with sound. |
+| M0.3 | Not mirrored | Wear a shirt with text (or hold up a page with writing). Record a few seconds, tap Done, then Export. In the Photos app the text in the clip reads correctly, left to right. |
+| M0.4 | Saved to Photos | The first export asks permission to add to Photos, then shows "Saved to Photos". The video plays in Photos with sound. |
 | M0.5 | Not HDR | In Photos, open the clip and swipe up (or tap the i). It shows no "HDR" or "Dolby Vision" label. |
 | M0.6 | Ring light | Tap the light button. A bright ring appears around a smaller preview and the screen jumps to full brightness. |
 | M0.7 | Brightness restores | Tap the light button again: the ring goes away and the screen returns to the brightness it had before. Turn the light on, swipe home: your normal brightness comes back. Reopen the app: the light is still on and bright. |
@@ -57,3 +57,5 @@ the first clip); Claude measures it there and nothing is uploaded anywhere.
 | M2.8 | Resume a draft | Record a segment, open the Library, then reopen the draft from Drafts: the camera has that segment and you can keep recording. |
 | M2.9 | Files app | Files > On My iPhone > Grand Blade > projects shows the project folder with `export.mp4` in it. |
 | M2.10 | Storage and cleanup | The Library shows free space and what Grand Blade uses. "Clean up raw clips" frees space and the finished video still plays. |
+| M2.11 | Preview sound | Flip the side switch to silent (or turn on Silent Mode). Play the clips in Review: the picture moves and you hear sound from the speaker. Go back to the camera and record a clip: the mic meter moves and the clip has sound. |
+| M2.12 | Leaving during export | Start exporting a long video and swipe home. Come back: the app says the export stopped, every clip is still in Review, and Export works again. |
