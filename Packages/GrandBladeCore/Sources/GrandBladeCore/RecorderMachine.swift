@@ -25,6 +25,7 @@ public enum RecorderEffect: Equatable, Sendable {
     case discardedTooShort(fileName: String, durationMs: Int)
     case beginExport
     case cancelExport
+    case updateSegment(SegmentInfo)
 }
 
 /// The pure recording state machine: events in, effects out.
@@ -245,7 +246,48 @@ public struct RecorderMachine: Equatable, Sendable {
         return [.cancelExport]
     }
 
+    // MARK: M2 review-phase edits
+
+    public mutating func moveSegment(fromIndex: Int, toIndex: Int) -> [RecorderEffect] {
+        guard phase == .review,
+              segments.indices.contains(fromIndex), segments.indices.contains(toIndex),
+              fromIndex != toIndex else { return [] }
+        let moved = segments.remove(at: fromIndex)
+        segments.insert(moved, at: toIndex)
+        return renumber()
+    }
+
+    public mutating func trimSegment(id: UUID, startMs: Int, endMs: Int) -> [RecorderEffect] {
+        guard phase == .review, let index = segments.firstIndex(where: { $0.id == id }) else { return [] }
+        let clamped = TrimMath.clamp(startMs: startMs, endMs: endMs, durationMs: segments[index].durationMs)
+        if clamped.startMs == segments[index].trimStartMs && clamped.endMs == segments[index].trimEndMs {
+            return []
+        }
+        segments[index].trimStartMs = clamped.startMs
+        segments[index].trimEndMs = clamped.endMs
+        return [.updateSegment(segments[index])]
+    }
+
+    public mutating func deleteSegment(id: UUID) -> [RecorderEffect] {
+        guard phase == .review, let index = segments.firstIndex(where: { $0.id == id }) else { return [] }
+        let removed = segments.remove(at: index)
+        var effects: [RecorderEffect] = [.removeSegment(id: removed.id), .deleteFile(fileName: removed.fileName)]
+        effects.append(contentsOf: renumber())
+        if segments.isEmpty { phase = .idle }
+        return effects
+    }
+
     // MARK: Helpers
+
+    /// Renumbers `order` 0..n-1 and returns `.updateSegment` for each segment whose order changed.
+    private mutating func renumber() -> [RecorderEffect] {
+        var effects: [RecorderEffect] = []
+        for index in segments.indices where segments[index].order != index {
+            segments[index].order = index
+            effects.append(.updateSegment(segments[index]))
+        }
+        return effects
+    }
 
     private mutating func beginRecording(nowMs: Int64) -> RecorderEffect {
         let name = ProjectFiles.segmentFileName(index: nextSegmentIndex)
