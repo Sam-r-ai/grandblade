@@ -417,19 +417,22 @@ struct ReviewView: View {
                     .frame(width: 70, height: 116, alignment: .topLeading)
             }
             .frame(width: 70, height: 116)
-            .overlay(alignment: .bottomLeading) {
-                if let fraction = progress {
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Color.white.opacity(0.28))
-                        Rectangle().fill(AppTheme.accent)
-                            .frame(width: 70 * CGFloat(fraction))
-                    }
-                    .frame(width: 70, height: 4)
-                }
-            }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(selected ? AppTheme.accent : Color.white.opacity(0.12), lineWidth: selected ? 3 : 1))
+            // D30 playhead bar: inside the cell, above the length label, white on a dark track, so it
+            // reads on top of the amber selection border (at the very bottom it was hidden by it).
+            .overlay(alignment: .bottom) {
+                if let fraction = progress {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.black.opacity(0.5))
+                        Capsule().fill(Color.white)
+                            .frame(width: 58 * CGFloat(min(max(fraction, 0), 1)))
+                    }
+                    .frame(width: 58, height: 4)
+                    .padding(.bottom, 31)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)

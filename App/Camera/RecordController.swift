@@ -1013,7 +1013,12 @@ final class RecordController {
         case .interruptionBegan:
             interruptCapture()
         case .interruptionEnded:
-            break
+            // D28: the app owns the audio session and iOS deactivates it for a call or Siri. When the
+            // interruption ends without the app leaving the screen (call declined from the banner),
+            // no .active transition follows, so turn recording audio back on here.
+            if cameraVisible && engineReady {
+                prepareAudioForRecording()
+            }
         case .runtimeError:
             showToast("Camera error")
         }
