@@ -61,7 +61,8 @@ final class VideoOpsExportTests: XCTestCase {
         XCTAssertEqual(abs(oriented.height), 1920, accuracy: 1)
         let frameRate = try await track.load(.nominalFrameRate)
         XCTAssertEqual(Double(frameRate), 30, accuracy: 2)
-        let description = try XCTUnwrap(try await track.load(.formatDescriptions).first)
+        let descriptions = try await track.load(.formatDescriptions)
+        let description = try XCTUnwrap(descriptions.first)
         XCTAssertEqual(CMFormatDescriptionGetMediaSubType(description), kCMVideoCodecType_H264, "codec avc1")
         let transfer = CMFormatDescriptionGetExtension(description,
                                                        extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
