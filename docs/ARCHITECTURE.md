@@ -30,6 +30,10 @@ change this file in the same commit and say why in `PROGRESS.md`.
 | D20 | The fake capture engine also writes an AAC tone track. | Lets simulator tests check that merged audio and video come out the same length (the sync proxy CI can run). |
 | D21 | The D17 covers (Review, Library, the video player) are layers inside `CameraScreen`'s root `ZStack`, not system `fullScreenCover`s; the camera layer is accessibility-hidden and non-interactive while one is up. Review, export progress and the finished screen share one layer (driven by the machine phase). | Presenting one system cover while another dismisses (export.library, delete last clip) is a known SwiftUI race; layers switch in the same update, and UI tests see exactly one screen. |
 | D22 | After a successful export the store moves to a fresh draft at once; the machine stays in `.finished` (showing the exported project) until the user picks Library or New video. `newestDraft` ignores finished projects, so a kill on that screen also reopens on a fresh draft. | The finished project can never be recorded into again, whatever the user picks. |
+| D23 | While a preview or a finished video plays (Review play-all, the trim card, the Library video screen) the audio session is set to `.playback` / `.moviePlayback`. The category, mode and options in force before are saved first and restored exactly when the cover closes and again at the top of `RecordController.start()`, before the capture session restarts. One helper owns this: `App/Services/PlaybackAudio.swift`. | The silent switch must not mute previews and sound should use the speaker. The capture session configures its own recording audio and the M1 external-mic routing must stay untouched, so Grand Blade never builds a recording configuration; it only puts back what it found. |
+| D24 | Export writes `export.tmp.mp4` and moves it to `export.mp4` (replacing any file) only after the encode finished and the measured duration is above zero, right before the project is marked finished. Cancel, failure or a zero-length result deletes the temp; launch reconcile deletes any leftover temp. Free space below `max(500 MB, seconds x 1.5 MB x 2)` (`ExportSpacePolicy`) refuses the export. Errors are logged with `os.Logger` (subsystem = bundle id, category `export`) and shown as "Export failed (<code>)". iOS interrupts composition exports when the app leaves the foreground even inside a background task, so going to `.background` while exporting cancels back to Review (raw clips untouched) and the next `.active` shows a toast; the progress screen says to keep the app open. | A kill or interruption can never leave a half-written `export.mp4` that looks finished; a full disk fails fast instead of mid-encode; a background interruption is explained instead of being a silent failure. |
+| D25 | The current project id is kept in `UserDefaults` under `project.currentId` whenever the store's current project changes. Launch opens that project if it still exists and is a draft, else the newest draft. | Relaunch returns to the draft the user resumed, not merely the newest one. |
+| D26 | The Review player reports its own state in the value of `review.player` (see the identifier table) and the play button is disabled until the item is ready; a failed item shows "Preview unavailable. Export still works." The preview composition leaves the BT.709 color properties unset (they are set for the export only). The player model creates its `AVPlayer` lazily, so a re-rendered parent never allocates one. | Nobody could tell why the preview was black; state and error are now visible to the user and to UI tests. |
 
 ## Module boundary
 
@@ -527,8 +531,15 @@ audio track are allowed (silence for that span).
 | `video.screen`, `video.close` | M2: full-screen player for a finished video |
 | `trim.cancel`, `rename.cancel` | M2: cancel buttons of the trim card and the rename card |
 | `library.toast` | M2: status message inside the Library (e.g. "Saved to Photos") |
+| `review.player` value | M2 fix pass: `loading`; `ready t=<s>` (item ready); `ready-frame t=<s>` (item ready AND the AVPlayerLayer has a frame, `isReadyForDisplay`); `failed <domain> <code>` (item or composition error). `<s>` is the current playback time in seconds with one decimal, e.g. `ready-frame t=1.2`. |
+| `review.player.failed` | M2 fix pass: the "Preview unavailable. Export still works." text shown in the player area when the preview failed (`review.playAll` is hidden then; while `loading` it is disabled and shows a spinner) |
+| `export.hint` | M2 fix pass: "Keep Grand Blade open while exporting." under the progress bar |
+| `rename.clear` | M2 fix pass: xmark button inside the rename field (shown while the field has text) |
+| `library.item.<i>` label/hint | M2 fix pass: the label is exactly the project title; the creation date is the accessibility hint |
+
+Persisted keys: `project.currentId` (D25), `export.autoSaveToPhotos` (D16), `light.settings.v1`.
 
 ### Files on the phone
-`Documents/projects/<projectId>/` holds `seg_<n>.mov`, `export.mp4`, `thumb.jpg`,
+`Documents/projects/<projectId>/` holds `seg_<n>.mov`, `export.mp4` (written as `export.tmp.mp4` first, D24), `thumb.jpg`,
 `transcript.json`. Light settings live in `UserDefaults` under `light.settings.v1` (JSON of
 `LightSettings`). Secrets (M4+) live in the Keychain only.

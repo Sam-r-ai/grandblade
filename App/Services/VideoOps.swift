@@ -61,7 +61,7 @@ struct AVVideoOps: VideoOps {
     // MARK: Merge
 
     func merge(_ clips: [ClipRange], to output: URL, progress: @escaping (Double) -> Void) async throws {
-        let built = try await buildComposition(clips)
+        let built = try await buildComposition(clips, forExport: true)
 
         guard let session = AVAssetExportSession(asset: built.composition, presetName: AVAssetExportPreset1920x1080) else {
             throw VideoOpsError.exportUnavailable
@@ -76,7 +76,7 @@ struct AVVideoOps: VideoOps {
 
     /// The same composition merge() exports, as a playable item (D18).
     func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem {
-        let built = try await buildComposition(clips)
+        let built = try await buildComposition(clips, forExport: false)
         let item = AVPlayerItem(asset: built.composition)
         item.videoComposition = built.videoComposition
         return item
@@ -84,8 +84,10 @@ struct AVVideoOps: VideoOps {
 
     /// Shared by merge and makePlayerItem. Per clip ONE time range (timescale 600) drives both the
     /// video and the audio insert at the same cursor, so the tracks cannot drift apart (D18).
-    private func buildComposition(_ clips: [ClipRange]) async throws -> (composition: AVMutableComposition,
-                                                                          videoComposition: AVMutableVideoComposition) {
+    /// The BT.709 color properties are set only for the export file; the preview item leaves them
+    /// unset so the player picks its own pipeline. Internal so unit tests can inspect the result.
+    func buildComposition(_ clips: [ClipRange], forExport: Bool) async throws -> (composition: AVMutableComposition,
+                                                                                   videoComposition: AVMutableVideoComposition) {
         guard !clips.isEmpty else { throw VideoOpsError.invalidRange }
 
         let composition = AVMutableComposition()
@@ -122,7 +124,9 @@ struct AVVideoOps: VideoOps {
                         audioTrack = composition.addMutableTrack(withMediaType: .audio,
                                                                  preferredTrackID: kCMPersistentTrackID_Invalid)
                     }
-                    try audioTrack?.insertTimeRange(audioRange, of: sourceAudio, at: cursor)
+                    // Keep the source's own offset when its audio starts later than its video.
+                    let audioAt = CMTimeAdd(cursor, CMTimeSubtract(audioRange.start, range.start))
+                    try audioTrack?.insertTimeRange(audioRange, of: sourceAudio, at: audioAt)
                 }
             }
 
@@ -145,9 +149,11 @@ struct AVVideoOps: VideoOps {
         videoComposition.renderSize = target
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
         videoComposition.instructions = instructions
-        videoComposition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
-        videoComposition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
-        videoComposition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        if forExport {
+            videoComposition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+            videoComposition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+            videoComposition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        }
         return (composition, videoComposition)
     }
 

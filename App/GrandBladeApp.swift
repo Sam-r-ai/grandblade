@@ -50,6 +50,7 @@ enum AppEnvironment {
         let projects = documentsURL.appendingPathComponent(ProjectFiles.projectsFolderName, isDirectory: true)
         try? manager.removeItem(at: projects)
         LightSettingsStore().reset()
+        UserDefaults.standard.removeObject(forKey: ProjectStore.currentIdKey)
     }
 
     static func makeContainer() -> ModelContainer {

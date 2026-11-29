@@ -38,11 +38,32 @@ class UITestBase: XCTestCase {
         XCTAssertEqual(result, .completed, "Expected value \(expected) for \(element.identifier)")
     }
 
+    /// Uses XCTest's own non-existence wait, so a starved host never snapshots a vanished element.
     func waitForGone(_ element: XCUIElement, timeout: TimeInterval) {
-        let predicate = NSPredicate(format: "exists == false")
+        XCTAssertTrue(element.waitForNonExistence(timeout: timeout), "Expected \(element.identifier) to disappear")
+    }
+
+    /// Waits until the element's accessibility value begins with the prefix; returns the last value.
+    @discardableResult
+    func waitForValue(beginningWith prefix: String, of element: XCUIElement, timeout: TimeInterval) -> String {
+        let predicate = NSPredicate(format: "value BEGINSWITH %@", prefix)
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
         let result = XCTWaiter().wait(for: [expectation], timeout: timeout)
-        XCTAssertEqual(result, .completed, "Expected \(element.identifier) to disappear")
+        let value = element.value as? String ?? ""
+        XCTAssertEqual(result, .completed, "Expected value of \(element.identifier) to begin with \(prefix), got \(value)")
+        return value
+    }
+
+    /// "ready-frame t=1.2" -> 1.2
+    func playerSeconds(_ value: String) -> Double? {
+        guard let range = value.range(of: "t=") else { return nil }
+        return Double(value[range.upperBound...])
+    }
+
+    /// "1:05" or "1:02:03" -> seconds (the Review total and Library lengths).
+    func clockSeconds(_ text: String) -> Int {
+        let parts = text.split(separator: ":").compactMap { Int($0) }
+        return parts.reduce(0) { $0 * 60 + $1 }
     }
 
     func waitForEnabled(_ element: XCUIElement, _ enabled: Bool, timeout: TimeInterval) {
@@ -53,16 +74,16 @@ class UITestBase: XCTestCase {
     }
 
     /// Records one segment of about 1.2 s and waits until the count reaches `expectedCount`.
-    func recordSegment(expectedCount: Int) {
+    func recordSegment(expectedCount: Int, seconds: Double = 1.2) {
         let record = app.buttons["camera.record"]
         XCTAssertTrue(record.waitForExistence(timeout: 30))
         waitForValue("idle", of: record, timeout: 15)
         record.tap()
         waitForValue("recording", of: record, timeout: 30)
-        Thread.sleep(forTimeInterval: 1.2)
+        Thread.sleep(forTimeInterval: seconds)
         record.tap()
         // The count only advances once the machine is back at rest, which implies "idle".
-        waitForValue(String(expectedCount), of: element("camera.segmentCount"), timeout: 20)
+        waitForValue(String(expectedCount), of: element("camera.segmentCount"), timeout: 60)
     }
 
     /// Waits until the element exists.

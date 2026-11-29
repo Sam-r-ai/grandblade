@@ -1,53 +1,154 @@
 import SwiftUI
 import AVFoundation
+import os
 import GrandBladeCore
 
-/// Plays the composition of every clip, in order, with trims applied.
+private let playerLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.grandblademedia.grandblade",
+                             category: "review-player")
+
+/// Where the preview item is. `failed` carries "<domain> <code>" of the item error.
+enum ReviewPlayerState: Equatable {
+    case loading
+    case ready
+    case failed(String)
+}
+
+/// Plays the composition of every clip, in order, with trims applied (D26: it reports its own state).
 @Observable
 @MainActor
 final class ReviewPlayerModel {
-    let player = AVPlayer()
+    /// Created on first use, so a discarded copy of the model (a re-rendered parent) never makes a player.
+    @ObservationIgnored private(set) lazy var player: AVPlayer = {
+        let created = AVPlayer()
+        created.actionAtItemEnd = .pause
+        return created
+    }()
+
+    private(set) var state: ReviewPlayerState = .loading
     private(set) var isPlaying = false
-    private(set) var failed = false
+    private(set) var layerReady = false
+    private(set) var currentSeconds: Double = 0
+
     @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var timeObserverPlayer: AVPlayer?
 
-    init() {
-        player.actionAtItemEnd = .pause
-    }
+    init() {}
 
-    func load(_ item: AVPlayerItem) {
-        pause()
-        failed = false
+    deinit {
         if let observer = endObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let token = timeObserver {
+            timeObserverPlayer?.removeTimeObserver(token)
+        }
+    }
+
+    /// The value of `review.player`: `loading`, `ready` / `ready-frame` followed by ` t=<seconds>`,
+    /// or `failed <domain> <code>`.
+    var statusValue: String {
+        switch state {
+        case .loading:
+            return "loading"
+        case .ready:
+            let base = layerReady ? "ready-frame" : "ready"
+            return base + " t=" + String(format: "%.1f", currentSeconds)
+        case .failed(let detail):
+            return "failed " + detail
+        }
+    }
+
+    var isReady: Bool { state == .ready }
+
+    func load(_ item: AVPlayerItem) {
+        pause()
+        state = .loading
+        currentSeconds = 0
+        if let observer = endObserver {
+            NotificationCenter.default.removeObserver(observer)
+            endObserver = nil
+        }
+        statusObservation = nil
+        installTimeObserverIfNeeded()
+
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                              object: item,
                                                              queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.isPlaying = false
                 _ = await self?.player.seek(to: .zero)
+                self?.currentSeconds = 0
+            }
+        }
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                self?.statusChanged(of: observed)
             }
         }
         player.replaceCurrentItem(with: item)
     }
 
-    func markFailed() {
+    private func statusChanged(of item: AVPlayerItem) {
+        guard item === player.currentItem else { return }
+        switch item.status {
+        case .readyToPlay:
+            state = .ready
+        case .failed:
+            let error = item.error as NSError?
+            let detail = "\(error?.domain ?? "unknown") \(error?.code ?? 0)"
+            playerLog.error("preview item failed: \(detail, privacy: .public) \(item.error?.localizedDescription ?? "", privacy: .public)")
+            pause()
+            state = .failed(detail)
+        default:
+            state = .loading
+        }
+    }
+
+    private func installTimeObserverIfNeeded() {
+        guard timeObserver == nil else { return }
+        let current = player
+        timeObserverPlayer = current
+        timeObserver = current.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10),
+                                                       queue: .main) { [weak self] time in
+            guard let self = self else { return }
+            let seconds = time.seconds
+            guard seconds.isFinite else { return }
+            let rounded = (seconds * 10).rounded() / 10
+            if rounded != self.currentSeconds {
+                self.currentSeconds = rounded
+            }
+        }
+    }
+
+    func layerReadyChanged(_ ready: Bool) {
+        if layerReady != ready {
+            layerReady = ready
+        }
+    }
+
+    /// The composition could not even be built.
+    func markFailed(_ error: Error) {
         pause()
-        failed = true
+        let nsError = error as NSError
+        playerLog.error("preview build failed: \(nsError.domain, privacy: .public) \(nsError.code)")
+        state = .failed("\(nsError.domain) \(nsError.code)")
     }
 
     func toggle() {
         if isPlaying {
             pause()
-        } else {
+        } else if isReady {
+            PlaybackAudio.shared.begin()
             player.play()
             isPlaying = true
         }
     }
 
     func pause() {
-        player.pause()
+        if timeObserverPlayer != nil || isPlaying {
+            player.pause()
+        }
         isPlaying = false
     }
 }
@@ -62,6 +163,11 @@ struct ReviewView: View {
     @State private var showTrimCard = false
 
     private var segments: [SegmentInfo] { controller.machine.segments }
+
+    private var isExporting: Bool {
+        if case .exporting = controller.machine.phase { return true }
+        return false
+    }
 
     private var selectedIndex: Int? {
         if let id = selectedId, let index = segments.firstIndex(where: { $0.id == id }) {
@@ -87,6 +193,8 @@ struct ReviewView: View {
                 ExportDoneView(controller: controller)
             } else {
                 editor
+                    .allowsHitTesting(!isExporting)
+                    .accessibilityHidden(isExporting)
                 if case .exporting = controller.machine.phase {
                     ExportProgressView(controller: controller)
                 }
@@ -104,6 +212,10 @@ struct ReviewView: View {
                 model.pause()
             }
         }
+        .onDisappear {
+            model.pause()
+            PlaybackAudio.shared.end()
+        }
     }
 
     private func rebuildPlayer() async {
@@ -114,7 +226,7 @@ struct ReviewView: View {
             model.load(item)
         } catch {
             if Task.isCancelled { return }
-            model.markFailed()
+            model.markFailed(error)
         }
     }
 
@@ -199,26 +311,46 @@ struct ReviewView: View {
     }
 
     private var playerArea: some View {
-        ZStack(alignment: .bottom) {
-            PlayerLayerView(player: model.player)
+        let state = model.state
+        return ZStack(alignment: .bottom) {
+            PlayerLayerView(player: model.player,
+                            onReadyForDisplay: { [model] ready in model.layerReadyChanged(ready) })
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .accessibilityElement()
                 .accessibilityLabel("Preview of all clips")
+                .accessibilityValue(model.statusValue)
                 .accessibilityIdentifier("review.player")
 
-            Button(action: { model.toggle() }) {
-                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .bold))
+            if case .failed = state {
+                Text("Preview unavailable. Export still works.")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("review.player.failed")
+            } else {
+                Button(action: { model.toggle() }) {
+                    ZStack {
+                        if state == .loading {
+                            ProgressView()
+                                .tint(Color.white)
+                        } else {
+                            Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 20, weight: .bold))
+                        }
+                    }
                     .frame(width: 54, height: 54)
                     .background(Circle().fill(Color.black.opacity(0.55)))
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 1))
                     .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(state != .ready)
+                .padding(.bottom, 14)
+                .accessibilityLabel("Play all")
+                .accessibilityValue(model.isPlaying ? "playing" : "paused")
+                .accessibilityIdentifier("review.playAll")
             }
-            .buttonStyle(.plain)
-            .padding(.bottom, 14)
-            .accessibilityLabel("Play all")
-            .accessibilityValue(model.isPlaying ? "playing" : "paused")
-            .accessibilityIdentifier("review.playAll")
         }
         .aspectRatio(9.0 / 16.0, contentMode: .fit)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -377,7 +509,7 @@ struct ExportProgressView: View {
         let progress = controller.exportProgress
         let percent = Int((progress * 100).rounded())
         ZStack {
-            Color.black.opacity(0.88)
+            AppTheme.background
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
 
@@ -397,6 +529,12 @@ struct ExportProgressView: View {
                     .accessibilityLabel("Export progress")
                     .accessibilityValue("\(percent)%")
                     .accessibilityIdentifier("export.progress")
+
+                Text("Keep Grand Blade open while exporting.")
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundStyle(Color.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("export.hint")
 
                 Button(action: { controller.cancelExport() }) {
                     Text("Cancel")

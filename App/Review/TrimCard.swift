@@ -91,6 +91,7 @@ struct TrimCard: View {
             .padding(16)
         }
         .onAppear {
+            PlaybackAudio.shared.begin()
             if player == nil {
                 let created = AVPlayer(url: clipURL)
                 created.isMuted = true
@@ -100,6 +101,7 @@ struct TrimCard: View {
         }
         .onDisappear {
             player?.pause()
+            PlaybackAudio.shared.end()
         }
     }
 

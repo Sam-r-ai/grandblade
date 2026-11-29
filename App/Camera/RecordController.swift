@@ -3,7 +3,11 @@ import Observation
 import SwiftUI
 import UIKit
 import AVFoundation
+import os
 import GrandBladeCore
+
+private let exportLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.grandblademedia.grandblade",
+                               category: "export")
 
 /// Which Library tab is showing.
 enum LibraryTab: String {
@@ -58,6 +62,8 @@ final class RecordController {
     private(set) var finishedExport: FinishedExport?
     /// False once the export has been written and only bookkeeping remains.
     private(set) var exportCancellable: Bool = true
+    /// Project ids whose export is being saved to Photos right now (a second tap is ignored).
+    private(set) var savingProjectIds: Set<UUID> = []
 
     let engine: any CaptureEngine
 
@@ -71,6 +77,8 @@ final class RecordController {
     @ObservationIgnored private let exportDefaults: UserDefaults
     @ObservationIgnored private var exportTask: Task<Void, Never>?
     @ObservationIgnored private var exportGeneration = 0
+    /// Set when going to the background stopped a running export (D24); the notice shows on return.
+    @ObservationIgnored private var exportStoppedByBackground = false
     @ObservationIgnored private var exportBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private let skipPermissions: Bool
     @ObservationIgnored private var eventTask: Task<Void, Never>?
@@ -176,6 +184,8 @@ final class RecordController {
     // MARK: Lifecycle
 
     func start() async {
+        // D23: put the audio session back exactly as it was before any preview played.
+        PlaybackAudio.shared.end()
         cameraVisible = true
         UIApplication.shared.isIdleTimerDisabled = true
 
@@ -230,6 +240,10 @@ final class RecordController {
         switch phase {
         case .active:
             sceneIsActive = true
+            if exportStoppedByBackground {
+                exportStoppedByBackground = false
+                showToast("Export stopped because Grand Blade left the screen. Tap Export to try again.")
+            }
             if cameraVisible {
                 UIApplication.shared.isIdleTimerDisabled = true
                 if engineReady {
@@ -245,6 +259,7 @@ final class RecordController {
             brightness.restore()
         case .background:
             sceneIsActive = false
+            stopExportForBackground()
             UIApplication.shared.isIdleTimerDisabled = false
             interruptCapture()
             turnTorchOff()
@@ -255,6 +270,14 @@ final class RecordController {
         @unknown default:
             break
         }
+    }
+
+    /// iOS interrupts video-composition exports when the app leaves the foreground, even inside a
+    /// background task, so a running export is stopped cleanly and the user starts it again (D24).
+    private func stopExportForBackground() {
+        guard case .exporting = machine.phase, exportCancellable else { return }
+        exportStoppedByBackground = true
+        perform(machine.cancelExport())
     }
 
     private func turnTorchOff() {
@@ -351,8 +374,23 @@ final class RecordController {
 
     /// `library.newVideo`: a fresh draft on Camera (the current one stays in the Library if it has clips).
     func newVideoFromLibrary() {
-        startNewDraft()
-        showLibrary = false
+        if startNewDraft() {
+            showLibrary = false
+        } else {
+            showToast("Finishing the last clip, try again in a moment.")
+        }
+    }
+
+    /// Library row or "Open draft": resumes the draft and closes the Library, unless the switch
+    /// was refused (a clip is still finishing).
+    func openDraftFromLibrary(_ id: UUID) {
+        if !canSwitchProject {
+            showToast("Finishing the last clip, try again in a moment.")
+            return
+        }
+        if switchToProject(id) {
+            showLibrary = false
+        }
     }
 
     // MARK: Projects (M2)
@@ -365,21 +403,25 @@ final class RecordController {
     }
 
     /// Starts a fresh draft and loads it into the machine. A draft with clips stays in the Library.
-    func startNewDraft() {
-        guard canSwitchProject else { return }
+    @discardableResult
+    func startNewDraft() -> Bool {
+        guard canSwitchProject else { return false }
         projects.startNewDraft()
         machine.restore(segments: projects.segments(), camera: machine.camera)
         finishedExport = nil
         dataRevision += 1
+        return true
     }
 
     /// Restores another draft into the machine (resume from the Library, M2.8).
-    func switchToProject(_ id: UUID) {
-        guard canSwitchProject else { return }
-        guard projects.openProject(id: id) else { return }
+    @discardableResult
+    func switchToProject(_ id: UUID) -> Bool {
+        guard canSwitchProject else { return false }
+        guard projects.openProject(id: id) else { return false }
         machine.restore(segments: projects.segments(), camera: machine.camera)
         finishedExport = nil
         dataRevision += 1
+        return true
     }
 
     func renameProject(_ id: UUID, to title: String) -> Bool {
@@ -404,8 +446,11 @@ final class RecordController {
             showToast("The video file is missing")
             return
         }
+        guard !savingProjectIds.contains(id) else { return }
+        savingProjectIds.insert(id)
         let saver = photoSaver
         Task {
+            defer { self.savingProjectIds.remove(id) }
             do {
                 try await saver.saveVideo(at: url)
                 self.projects.setSavedToPhotos(true, projectId: id)
@@ -462,7 +507,13 @@ final class RecordController {
     }
 
     func startExport() {
-        guard machine.phase == .review, ExportPlan.totalMs(for: machine.segments) > 0 else { return }
+        guard machine.phase == .review else { return }
+        let totalMs = ExportPlan.totalMs(for: machine.segments)
+        guard totalMs > 0 else { return }
+        guard ExportSpacePolicy.hasRoom(freeBytes: freeBytes(), totalMs: totalMs) else {
+            showToast("Not enough free space to export.")
+            return
+        }
         perform(machine.startExport())
     }
 
@@ -475,6 +526,8 @@ final class RecordController {
         let clips = clipRanges()
         let folder = projects.projectURL
         let output = folder.appendingPathComponent(ProjectFiles.exportFileName)
+        // D24: the encoder writes to a temp file; it becomes export.mp4 only after it is verified.
+        let temp = folder.appendingPathComponent(ProjectFiles.exportTempFileName)
         let thumbURL = folder.appendingPathComponent(ProjectFiles.thumbnailFileName)
         let exportedId = projects.projectId
         let ops = videoOps
@@ -484,9 +537,10 @@ final class RecordController {
         UIApplication.shared.isIdleTimerDisabled = true
         beginExportBackgroundTask()
         exportTask?.cancel()
+        try? FileManager.default.removeItem(at: temp)
         exportTask = Task { [weak self] in
             do {
-                try await ops.merge(clips, to: output, progress: { value in
+                try await ops.merge(clips, to: temp, progress: { value in
                     Task { @MainActor in
                         guard let self = self, self.exportGeneration == generation else { return }
                         self.machine.exportProgressed(value)
@@ -495,21 +549,25 @@ final class RecordController {
                 try Task.checkCancellation()
                 guard let self = self, self.exportGeneration == generation else { return }
                 self.exportCancellable = false
-                try? await ops.thumbnail(of: output, atMs: 1000, to: thumbURL, maxDimension: 720)
-                let durationMs = (try? await ops.durationMs(of: output)) ?? 0
-                let attributes = try? FileManager.default.attributesOfItem(atPath: output.path)
+                try? await ops.thumbnail(of: temp, atMs: 1000, to: thumbURL, maxDimension: 720)
+                let durationMs = (try? await ops.durationMs(of: temp)) ?? 0
+                guard durationMs > 0 else { throw VideoOpsError.encodingFailed }
+                let attributes = try? FileManager.default.attributesOfItem(atPath: temp.path)
                 let sizeBytes = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+                try ExportFileMover.promote(temp: temp, to: output)
                 await self.finishExport(projectId: exportedId, output: output, durationMs: durationMs,
                                         sizeBytes: sizeBytes, generation: generation)
             } catch {
                 // A user cancel bumps the generation first, so only real failures get here.
                 guard let self = self, self.exportGeneration == generation else { return }
-                try? FileManager.default.removeItem(at: output)
+                let code = (error as NSError).code
+                exportLog.error("export failed: \(String(describing: error), privacy: .public) (domain \((error as NSError).domain, privacy: .public) code \(code))")
+                try? FileManager.default.removeItem(at: temp)
                 self.exportCancellable = true
                 self.endExportBackgroundTask()
                 if case .exporting = self.machine.phase {
                     self.machine.exportFailed()
-                    self.showToast("Export failed")
+                    self.showToast("Export failed (\(code))")
                 }
             }
         }
@@ -550,7 +608,7 @@ final class RecordController {
         exportGeneration += 1
         exportTask?.cancel()
         exportTask = nil
-        try? FileManager.default.removeItem(at: projects.projectURL.appendingPathComponent(ProjectFiles.exportFileName))
+        try? FileManager.default.removeItem(at: projects.projectURL.appendingPathComponent(ProjectFiles.exportTempFileName))
         endExportBackgroundTask()
     }
 
@@ -881,5 +939,16 @@ final class RecordController {
                 self.toast = nil
             }
         }
+    }
+}
+
+/// Moves a verified temp export into place (D24).
+enum ExportFileMover {
+    static func promote(temp: URL, to output: URL) throws {
+        let manager = FileManager.default
+        if manager.fileExists(atPath: output.path) {
+            try manager.removeItem(at: output)
+        }
+        try manager.moveItem(at: temp, to: output)
     }
 }

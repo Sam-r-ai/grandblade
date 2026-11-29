@@ -52,13 +52,20 @@ final class VideoOpsExportTests: XCTestCase {
         XCTAssertEqual(audioMs, videoMs, accuracy: 100)
         XCTAssertEqual(videoMs, Double(expectedMs), accuracy: 150)
 
-        // BT.709 transfer, when the simulator exposes it.
-        if let track = videoTracks.first,
-           let description = try await track.load(.formatDescriptions).first,
-           let transfer = CMFormatDescriptionGetExtension(description,
-                                                          extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String {
-            XCTAssertEqual(transfer, kCMFormatDescriptionTransferFunction_ITU_R_709_2 as String)
-        }
+        // The file itself: 1080x1920 after the transform, 30 fps, H.264, BT.709.
+        let track = try XCTUnwrap(videoTracks.first)
+        let natural = try await track.load(.naturalSize)
+        let transform = try await track.load(.preferredTransform)
+        let oriented = CGRect(origin: .zero, size: natural).applying(transform)
+        XCTAssertEqual(abs(oriented.width), 1080, accuracy: 1)
+        XCTAssertEqual(abs(oriented.height), 1920, accuracy: 1)
+        let frameRate = try await track.load(.nominalFrameRate)
+        XCTAssertEqual(Double(frameRate), 30, accuracy: 2)
+        let description = try XCTUnwrap(try await track.load(.formatDescriptions).first)
+        XCTAssertEqual(CMFormatDescriptionGetMediaSubType(description), kCMVideoCodecType_H264, "codec avc1")
+        let transfer = CMFormatDescriptionGetExtension(description,
+                                                       extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        XCTAssertEqual(transfer, kCMFormatDescriptionTransferFunction_ITU_R_709_2 as String)
     }
 
     func testMakePlayerItemDurationMatchesTheTrimmedTotal() async throws {

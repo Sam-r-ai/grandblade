@@ -4,6 +4,8 @@ import Foundation
 public enum ProjectFiles {
     public static let projectsFolderName = "projects"
     public static let exportFileName = "export.mp4"
+    /// The export is written here and moved to `exportFileName` only after it succeeded (D24).
+    public static let exportTempFileName = "export.tmp.mp4"
     public static let thumbnailFileName = "thumb.jpg"
     public static let transcriptFileName = "transcript.json"
     public static let segmentExtension = "mov"

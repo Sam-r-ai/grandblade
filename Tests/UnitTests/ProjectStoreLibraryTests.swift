@@ -202,4 +202,61 @@ final class ProjectStoreLibraryTests: XCTestCase {
         XCTAssertEqual(store.folderSize(projectId: store.projectId), 1234)
         XCTAssertEqual(store.totalSize(), 1234)
     }
+
+    // MARK: M2 fix pass
+
+    func testRelaunchReopensTheDraftTheUserResumed() throws {
+        let container = try Persistence.makeInMemoryContainer()
+        let root = TestSupport.tempDirectory()
+        let defaults = UserDefaults(suiteName: "grandblade.tests.\(UUID().uuidString)") ?? .standard
+        let store = ProjectStore(context: ModelContext(container), documentsURL: root, defaults: defaults)
+        let older = store.projectId
+        writeDummyFile("seg_1.mov", in: store.projectURL)
+        store.addSegment(info(0, 1))
+        store.startNewDraft()
+        let newer = store.projectId
+        XCTAssertNotEqual(older, newer)
+        writeDummyFile("seg_1.mov", in: store.projectURL)
+        store.addSegment(info(0, 1))
+
+        // The user resumes the older draft, then the app is relaunched.
+        XCTAssertTrue(store.openProject(id: older))
+        let relaunched = ProjectStore(context: ModelContext(container), documentsURL: root, defaults: defaults)
+        XCTAssertEqual(relaunched.projectId, older)
+
+        // With nothing remembered, the newest draft opens as before.
+        let fresh = UserDefaults(suiteName: "grandblade.tests.\(UUID().uuidString)") ?? .standard
+        let fallback = ProjectStore(context: ModelContext(container), documentsURL: root, defaults: fresh)
+        XCTAssertEqual(fallback.projectId, newer)
+
+        // A remembered project that is no longer a draft is ignored.
+        fresh.set(UUID().uuidString, forKey: ProjectStore.currentIdKey)
+        let unknown = ProjectStore(context: ModelContext(container), documentsURL: root, defaults: fresh)
+        XCTAssertEqual(unknown.projectId, newer)
+    }
+
+    func testRenameCapsTheTitleAtOneHundredCharacters() throws {
+        let store = try makeStore()
+        XCTAssertTrue(store.rename(projectId: store.projectId, to: "  " + String(repeating: "x", count: 150) + "  "))
+        XCTAssertEqual(store.project.title.count, 100)
+        XCTAssertFalse(store.rename(projectId: store.projectId, to: "   "))
+        XCTAssertEqual(store.project.title.count, 100)
+    }
+
+    func testReconcileDeletesALeftoverExportTemp() async throws {
+        let store = try makeStore()
+        writeBytes(100, ProjectFiles.exportTempFileName, in: store.projectURL)
+        await store.reconcile()
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: store.projectURL.appendingPathComponent(ProjectFiles.exportTempFileName).path))
+    }
+
+    func testLoadLibraryDerivesTotalsFromOnePass() async throws {
+        let store = try makeStore()
+        let id = makeFinishedProject(store)
+        let snapshot = await store.loadLibrary()
+        XCTAssertEqual(snapshot.items(status: .finished).map { $0.id }, [id])
+        XCTAssertEqual(snapshot.reclaimableBytes, 2000)
+        XCTAssertEqual(snapshot.usedBytes, store.totalSize())
+    }
 }

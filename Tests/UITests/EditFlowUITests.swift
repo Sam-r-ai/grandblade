@@ -16,13 +16,27 @@ final class EditFlowUITests: UITestBase {
         Thread.sleep(forTimeInterval: 1.0)
         snap("70-review-three-clips")
 
-        // Play all toggles.
+        // The player reports its own state (loading / ready / ready-frame / failed <domain> <code>).
+        let player = element("review.player")
+        waitForExists(player, timeout: 10)
+        let readyValue = waitForValue(beginningWith: "ready", of: player, timeout: 30)
+        snap("70b-review-player-ready")
+        XCTAssertFalse(readyValue.hasPrefix("failed"), "review.player said: \(readyValue)")
+        let frameValue = waitForValue(beginningWith: "ready-frame", of: player, timeout: 15)
+        XCTAssertTrue(frameValue.hasPrefix("ready-frame"), "review.player said: \(frameValue)")
+
+        // Play all toggles, and playback really advances.
         let play = app.buttons["review.playAll"]
         waitForExists(play, timeout: 10)
+        waitForEnabled(play, true, timeout: 30)
         XCTAssertEqual(play.value as? String, "paused")
+        let before = playerSeconds(player.value as? String ?? "") ?? 0
         play.tap()
         waitForValue("playing", of: play, timeout: 5)
+        Thread.sleep(forTimeInterval: 2.0)
         snap("71-review-playing")
+        let during = playerSeconds(player.value as? String ?? "") ?? 0
+        XCTAssertGreaterThan(during, before + 0.5, "playback did not advance: \(before) -> \(during) (\(player.value as? String ?? ""))")
         play.tap()
         waitForValue("paused", of: play, timeout: 5)
 
@@ -41,7 +55,7 @@ final class EditFlowUITests: UITestBase {
         // Trim clip 1 (index 0): about 0.2 s to 0.8 s.
         element("review.clip.0").tap()
         let clipBefore = element("review.clip.0").value as? String ?? ""
-        let totalBefore = element("review.total").value as? String ?? ""
+        let totalBefore = clockSeconds(element("review.total").value as? String ?? "")
         app.buttons["review.trim"].tap()
         waitForExists(element("trim.sheet"), timeout: 10)
         let start = app.sliders["trim.start"]
@@ -60,14 +74,14 @@ final class EditFlowUITests: UITestBase {
 
         let clipAfter = element("review.clip.0").value as? String ?? ""
         XCTAssertNotEqual(clipBefore, clipAfter, "the trimmed clip got shorter")
-        let totalAfter = element("review.total").value as? String ?? ""
+        let totalAfter = clockSeconds(element("review.total").value as? String ?? "")
         XCTAssertLessThanOrEqual(totalAfter, totalBefore, "the total never grows by trimming")
         snap("75-review-after-trim")
 
         // Move the trimmed clip later: it is now second.
         element("review.clip.0").tap()
         let earlier = app.buttons["review.moveEarlier"]
-        XCTAssertFalse(earlier.isEnabled, "the first clip cannot move earlier")
+        waitForEnabled(earlier, false, timeout: 10)
         app.buttons["review.moveLater"].tap()
         waitForValue(clipAfter, of: element("review.clip.1"), timeout: 10)
         waitForEnabled(app.buttons["review.moveLater"], false, timeout: 10)
@@ -118,12 +132,20 @@ final class EditFlowUITests: UITestBase {
         element("item.rename").tap()
         let field = app.textFields["rename.field"]
         waitForExists(field, timeout: 10)
+        snap("82a-rename-card-opened")
+        let clear = app.buttons["rename.clear"]
+        waitForExists(clear, timeout: 10)
+        clear.tap()
+        waitForGone(clear, timeout: 10)
         field.tap()
-        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 40) + "Renamed clip")
+        field.typeText("Renamed clip")
         snap("82-rename-card")
         app.buttons["rename.save"].tap()
         waitForGone(field, timeout: 10)
-        waitForLabel(containing: "Renamed clip", of: element("library.item.0"), timeout: 10)
+        let renamedLabel = NSPredicate(format: "label == %@", "Renamed clip")
+        let renamedWait = XCTNSPredicateExpectation(predicate: renamedLabel, object: element("library.item.0"))
+        XCTAssertEqual(XCTWaiter().wait(for: [renamedWait], timeout: 10), .completed,
+                       "item label was \(element("library.item.0").label)")
         snap("83-renamed")
 
         app.buttons["library.item.0.more"].tap()
@@ -222,5 +244,27 @@ final class EditFlowUITests: UITestBase {
         app.buttons["video.close"].tap()
         waitForGone(element("video.screen"), timeout: 10)
         XCTAssertTrue(element("library.item.0").exists)
+    }
+
+    // (f) drag-reorder in the clip strip: the first clip is the long one, dragging it to the end moves it there
+    func testDragReorderMovesAClip() throws {
+        launchFresh()
+        XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
+        recordSegment(expectedCount: 1, seconds: 3.4)
+        recordSegment(expectedCount: 2)
+        recordSegment(expectedCount: 3)
+        openReview()
+        for index in 0..<3 {
+            waitForExists(element("review.clip.\(index)"), timeout: 15)
+        }
+        let first = element("review.clip.0").value as? String ?? ""
+        let second = element("review.clip.1").value as? String ?? ""
+        XCTAssertNotEqual(first, second, "the first clip is longer, so the order can be told apart")
+        snap("120-reorder-before")
+
+        element("review.clip.0").press(forDuration: 0.6, thenDragTo: element("review.clip.2"))
+        waitForValue(first, of: element("review.clip.2"), timeout: 10)
+        XCTAssertEqual(element("review.clip.0").value as? String, second)
+        snap("121-reorder-after")
     }
 }

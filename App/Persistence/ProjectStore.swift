@@ -3,7 +3,7 @@ import SwiftData
 import GrandBladeCore
 
 /// One row of the Library: a draft or a finished project, ready to display.
-struct ProjectSummary: Identifiable, Equatable {
+struct ProjectSummary: Identifiable, Equatable, Sendable {
     let id: UUID
     let title: String
     let createdAt: Date
@@ -20,6 +20,30 @@ struct ProjectSummary: Identifiable, Equatable {
     let reclaimableBytes: Int64
 }
 
+/// Plain values read from one project row, so the folder walking can run off the main actor.
+struct ProjectRowInput: Sendable {
+    let id: UUID
+    let title: String
+    let createdAt: Date
+    let status: ProjectStatus
+    let durationMs: Int
+    let sizeBytes: Int64
+    let savedToPhotos: Bool
+    let segments: [SegmentInfo]
+}
+
+/// Everything the Library shows, computed from ONE pass over the project folders.
+struct LibrarySnapshot: Sendable {
+    let all: [ProjectSummary]
+    let usedBytes: Int64
+    let reclaimableBytes: Int64
+    let freeBytes: Int64
+
+    func items(status: ProjectStatus) -> [ProjectSummary] {
+        return all.filter { $0.status == status && (status == .finished || $0.segmentCount > 0) }
+    }
+}
+
 /// Owns the current project (usually a draft): its database rows and its folder in Documents,
 /// and knows every other project for the Library.
 /// Every change is saved immediately so a force-quit right after a stop loses nothing.
@@ -27,19 +51,42 @@ struct ProjectSummary: Identifiable, Equatable {
 final class ProjectStore {
     let context: ModelContext
     let documentsURL: URL
-    private let videoOps: any VideoOps
-    private(set) var project: ProjectRecord
+    /// UserDefaults key holding the id of the project the Camera is on (D25).
+    nonisolated static let currentIdKey = "project.currentId"
 
-    init(context: ModelContext, documentsURL: URL, videoOps: any VideoOps = AVVideoOps()) {
+    private let videoOps: any VideoOps
+    private let defaults: UserDefaults
+    private(set) var project: ProjectRecord {
+        didSet { rememberCurrent() }
+    }
+
+    init(context: ModelContext, documentsURL: URL, videoOps: any VideoOps = AVVideoOps(),
+         defaults: UserDefaults = .standard) {
         self.context = context
         self.documentsURL = documentsURL
         self.videoOps = videoOps
-        if let existing = ProjectStore.newestDraft(in: context) {
+        self.defaults = defaults
+        if let remembered = ProjectStore.rememberedDraft(in: context, defaults: defaults) {
+            self.project = remembered
+        } else if let existing = ProjectStore.newestDraft(in: context) {
             self.project = existing
         } else {
             self.project = ProjectStore.makeDraft(in: context)
         }
+        rememberCurrent()
         ensureFolder()
+    }
+
+    private func rememberCurrent() {
+        defaults.set(project.id.uuidString, forKey: ProjectStore.currentIdKey)
+    }
+
+    /// The draft the user was last on, if it still exists and is still a draft.
+    private static func rememberedDraft(in context: ModelContext, defaults: UserDefaults) -> ProjectRecord? {
+        guard let text = defaults.string(forKey: currentIdKey), let id = UUID(uuidString: text) else { return nil }
+        let descriptor = FetchDescriptor<ProjectRecord>()
+        let all = (try? context.fetch(descriptor)) ?? []
+        return all.first { $0.id == id && $0.status == ProjectStatus.draft.rawValue }
     }
 
     var projectId: UUID { project.id }
@@ -48,7 +95,7 @@ final class ProjectStore {
         return ProjectStore.folderURL(documentsURL: documentsURL, projectId: project.id)
     }
 
-    static func folderURL(documentsURL: URL, projectId: UUID) -> URL {
+    nonisolated static func folderURL(documentsURL: URL, projectId: UUID) -> URL {
         return documentsURL.appendingPathComponent(ProjectFiles.folderPath(projectId: projectId), isDirectory: true)
     }
 
@@ -109,8 +156,9 @@ final class ProjectStore {
     }
 
     /// Every project, newest first. Empty drafts are included; the Library filters them out.
+    /// Walks every project folder on the calling thread; the Library uses `loadLibrary()` instead.
     func summaries() -> [ProjectSummary] {
-        return allRecords().map { summary(of: $0) }
+        return ProjectStore.buildSummaries(rowInputs(), documentsURL: documentsURL)
     }
 
     /// Drafts with at least one clip, or finished projects; newest first.
@@ -121,25 +169,61 @@ final class ProjectStore {
     }
 
     func summary(of record: ProjectRecord) -> ProjectSummary {
-        let folder = ProjectStore.folderURL(documentsURL: documentsURL, projectId: record.id)
-        let status = ProjectStatus(rawValue: record.status) ?? .draft
+        return ProjectStore.buildSummary(rowInput(of: record), documentsURL: documentsURL)
+    }
+
+    /// Cheap, database-only: no disk access.
+    func rowInputs() -> [ProjectRowInput] {
+        return allRecords().map { rowInput(of: $0) }
+    }
+
+    private func rowInput(of record: ProjectRecord) -> ProjectRowInput {
+        return ProjectRowInput(id: record.id,
+                               title: record.title,
+                               createdAt: record.createdAt,
+                               status: ProjectStatus(rawValue: record.status) ?? .draft,
+                               durationMs: record.durationMs,
+                               sizeBytes: record.sizeBytes,
+                               savedToPhotos: record.savedToPhotos,
+                               segments: record.segments.map { $0.info })
+    }
+
+    /// One pass over the project folders, off the main actor: summaries, totals and reclaimable
+    /// bytes all derive from the same array.
+    func loadLibrary() async -> LibrarySnapshot {
+        let inputs = rowInputs()
+        let root = documentsURL
+        return await Task.detached(priority: .userInitiated) {
+            let all = ProjectStore.buildSummaries(inputs, documentsURL: root)
+            return LibrarySnapshot(all: all,
+                                   usedBytes: ProjectStore.totalSize(documentsURL: root),
+                                   reclaimableBytes: all.reduce(0) { $0 + $1.reclaimableBytes },
+                                   freeBytes: StorageInfo.freeBytes())
+        }.value
+    }
+
+    nonisolated static func buildSummaries(_ inputs: [ProjectRowInput], documentsURL: URL) -> [ProjectSummary] {
+        return inputs.map { buildSummary($0, documentsURL: documentsURL) }
+    }
+
+    nonisolated static func buildSummary(_ input: ProjectRowInput, documentsURL: URL) -> ProjectSummary {
+        let folder = folderURL(documentsURL: documentsURL, projectId: input.id)
         let exportExists = FileManager.default.fileExists(atPath: folder.appendingPathComponent(ProjectFiles.exportFileName).path)
         let raw = rawClipBytes(in: folder)
-        let infos = record.segments.map { $0.info }
-        let duration = status == .finished ? record.durationMs : ExportPlan.totalMs(for: infos)
-        let size = status == .finished ? record.sizeBytes : ProjectStore.directorySize(folder)
-        let canClean = CleanupPolicy.canRemoveRawClips(status: status, exportExists: exportExists)
-        return ProjectSummary(id: record.id,
-                              title: record.title,
-                              createdAt: record.createdAt,
-                              status: status,
+        let duration = input.status == .finished ? input.durationMs : ExportPlan.totalMs(for: input.segments)
+        let size = input.status == .finished ? input.sizeBytes : directorySize(folder)
+        let canClean = CleanupPolicy.canRemoveRawClips(status: input.status, exportExists: exportExists)
+        return ProjectSummary(id: input.id,
+                              title: input.title,
+                              createdAt: input.createdAt,
+                              status: input.status,
                               durationMs: duration,
                               sizeBytes: size,
-                              savedToPhotos: record.savedToPhotos,
-                              segmentCount: record.segments.count,
+                              savedToPhotos: input.savedToPhotos,
+                              segmentCount: input.segments.count,
                               exportExists: exportExists,
                               rawClipsKept: raw.count > 0,
-                              firstSegmentFile: infos.sorted { $0.order < $1.order }.first?.fileName,
+                              firstSegmentFile: input.segments.sorted { $0.order < $1.order }.first?.fileName,
                               reclaimableBytes: canClean ? raw.bytes : 0)
     }
 
@@ -201,11 +285,10 @@ final class ProjectStore {
         save()
     }
 
-    /// Renames a project; the title is trimmed and may not be empty.
+    /// Renames a project; the title is trimmed, capped at 100 characters and may not be empty.
     @discardableResult
     func rename(projectId: UUID, to title: String) -> Bool {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let target = record(id: projectId) else { return false }
+        guard let trimmed = ProjectTitle.normalized(title), let target = record(id: projectId) else { return false }
         target.title = trimmed
         save()
         return true
@@ -236,8 +319,12 @@ final class ProjectStore {
 
     /// Total bytes in Documents/projects.
     func totalSize() -> Int64 {
+        return ProjectStore.totalSize(documentsURL: documentsURL)
+    }
+
+    nonisolated static func totalSize(documentsURL: URL) -> Int64 {
         let root = documentsURL.appendingPathComponent(ProjectFiles.projectsFolderName, isDirectory: true)
-        return ProjectStore.directorySize(root)
+        return directorySize(root)
     }
 
     /// Sum of the finished projects' raw clips that cleanup may remove.
@@ -284,7 +371,7 @@ final class ProjectStore {
         }
     }
 
-    private func rawClipBytes(in folder: URL) -> (count: Int, bytes: Int64) {
+    private nonisolated static func rawClipBytes(in folder: URL) -> (count: Int, bytes: Int64) {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         var count = 0
         var bytes: Int64 = 0
@@ -301,7 +388,7 @@ final class ProjectStore {
             || name.hasPrefix("thumb_seg_") || name.hasPrefix("film_seg_")
     }
 
-    private static func directorySize(_ url: URL) -> Int64 {
+    private nonisolated static func directorySize(_ url: URL) -> Int64 {
         guard let walker = FileManager.default.enumerator(at: url,
                                                           includingPropertiesForKeys: [.fileSizeKey],
                                                           options: []) else { return 0 }
@@ -317,6 +404,7 @@ final class ProjectStore {
     /// Makes rows and files agree after a crash or kill: rows without a file are dropped,
     /// files without a row (app killed mid-take) become segments if long enough, else are deleted.
     func reconcile() async {
+        removeLeftoverExportTemps()
         let rows = segments()
         let names = (try? FileManager.default.contentsOfDirectory(atPath: projectURL.path)) ?? []
         let result = DraftReconciler.reconcile(rows: rows, segmentFilesOnDisk: names)
@@ -353,6 +441,19 @@ final class ProjectStore {
             }
         }
         save()
+    }
+
+    /// A kill mid-export leaves `export.tmp.mp4` behind; it is never a real export (D24).
+    private func removeLeftoverExportTemps() {
+        let root = documentsURL.appendingPathComponent(ProjectFiles.projectsFolderName, isDirectory: true)
+        let folders = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        for name in folders {
+            let temp = root.appendingPathComponent(name, isDirectory: true)
+                .appendingPathComponent(ProjectFiles.exportTempFileName)
+            if FileManager.default.fileExists(atPath: temp.path) {
+                try? FileManager.default.removeItem(at: temp)
+            }
+        }
     }
 
     // MARK: Helpers

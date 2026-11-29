@@ -70,6 +70,7 @@ jobs:
             -scheme GrandBlade \
             -destination "id=$UDID" \
             -resultBundlePath TestResults.xcresult \
+            -parallel-testing-enabled NO \
             -retry-tests-on-failure \
             -test-iterations 2 \
             CODE_SIGNING_ALLOWED=NO \

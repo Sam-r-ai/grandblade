@@ -8,11 +8,11 @@ struct LibraryView: View {
     let controller: RecordController
 
     @State private var tab: LibraryTab
-    @State private var items: [ProjectSummary] = []
-    @State private var freeBytes: Int64 = 0
-    @State private var usedBytes: Int64 = 0
-    @State private var reclaimable: Int64 = 0
+    /// Computed once per reload, off the main actor (E14); the tabs just filter it.
+    @State private var snapshot: LibrarySnapshot?
+    @State private var reloadGeneration = 0
     @State private var actionsFor: UUID?
+    @FocusState private var renameFocused: Bool
     @State private var renameFor: UUID?
     @State private var renameText: String = ""
     @State private var deleteFor: UUID?
@@ -22,8 +22,15 @@ struct LibraryView: View {
     init(controller: RecordController) {
         self.controller = controller
         _tab = State(initialValue: controller.libraryTab)
-        _items = State(initialValue: controller.projects.libraryItems(status: controller.libraryTab == .drafts ? .draft : .finished))
     }
+
+    private var items: [ProjectSummary] {
+        return snapshot?.items(status: tab == .drafts ? .draft : .finished) ?? []
+    }
+
+    private var freeBytes: Int64 { snapshot?.freeBytes ?? 0 }
+    private var usedBytes: Int64 { snapshot?.usedBytes ?? 0 }
+    private var reclaimable: Int64 { snapshot?.reclaimableBytes ?? 0 }
 
     var body: some View {
         ZStack {
@@ -63,9 +70,10 @@ struct LibraryView: View {
                     .transition(.opacity)
             }
 
-            if deleteFor != nil {
-                ConfirmCard(title: "Delete this video?",
-                            message: "It and its clips are removed from this iPhone. A copy in Photos stays.",
+            if let id = deleteFor {
+                let text = deleteText(for: snapshot?.all.first { $0.id == id })
+                ConfirmCard(title: text.title,
+                            message: text.message,
                             confirmTitle: "Delete",
                             confirmIdentifier: "delete.confirm",
                             cancelIdentifier: "delete.cancel",
@@ -99,15 +107,36 @@ struct LibraryView: View {
         .animation(.easeInOut(duration: 0.2), value: playing)
         .onAppear { reload() }
         .onChange(of: controller.dataRevision) { _, _ in reload() }
-        .onChange(of: tab) { _, _ in reload() }
     }
 
+    /// One walk over the project folders, off the main actor; a newer reload wins.
     private func reload() {
+        reloadGeneration += 1
+        let generation = reloadGeneration
         let store = controller.projects
-        items = store.libraryItems(status: tab == .drafts ? .draft : .finished)
-        freeBytes = StorageInfo.freeBytes()
-        usedBytes = store.totalSize()
-        reclaimable = store.reclaimableBytes()
+        Task {
+            let loaded = await store.loadLibrary()
+            if generation == reloadGeneration {
+                snapshot = loaded
+            }
+        }
+    }
+
+    private func deleteText(for item: ProjectSummary?) -> (title: String, message: String) {
+        guard let item = item else {
+            return ("Delete this video?", "It and its clips are removed from this iPhone.")
+        }
+        if item.status == .draft {
+            let count = item.segmentCount
+            let clips = count == 1 ? "1 clip" : "\(count) clips"
+            return ("Delete this draft?",
+                    "This draft has \(clips), \(Formatting.duration(ms: item.durationMs)) in all. The clips are deleted from this iPhone and cannot be brought back.")
+        }
+        var message = "The video and its clips are removed from this iPhone."
+        if item.savedToPhotos {
+            message += " A copy in Photos stays."
+        }
+        return ("Delete this video?", message)
     }
 
     // MARK: Header
@@ -255,7 +284,9 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if items.isEmpty {
+        if snapshot == nil {
+            Spacer()
+        } else if items.isEmpty {
             VStack(spacing: 6) {
                 Spacer()
                 Text(tab == .drafts ? "No drafts" : "No finished videos")
@@ -321,7 +352,8 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(item.title), \(date)")
+            .accessibilityLabel(item.title)
+            .accessibilityHint(date)
             .accessibilityValue(value)
             .accessibilityIdentifier("library.item.\(index)")
 
@@ -367,8 +399,7 @@ struct LibraryView: View {
     private func open(_ item: ProjectSummary) {
         actionsFor = nil
         if item.status == .draft {
-            controller.switchToProject(item.id)
-            controller.closeLibrary()
+            controller.openDraftFromLibrary(item.id)
         } else if item.exportExists {
             playing = item.id
         }
@@ -400,7 +431,8 @@ struct LibraryView: View {
                 }
 
                 if item.status == .finished {
-                    actionRow(icon: "photo.on.rectangle", title: "Save to Photos", identifier: "item.save") {
+                    actionRow(icon: "photo.on.rectangle", title: "Save to Photos", identifier: "item.save",
+                              enabled: !controller.savingProjectIds.contains(item.id)) {
                         actionsFor = nil
                         controller.saveProjectToPhotos(item.id)
                     }
@@ -426,12 +458,14 @@ struct LibraryView: View {
     }
 
     private func actionRow(icon: String, title: String, identifier: String, destructive: Bool = false,
-                           action: @escaping () -> Void) -> some View {
+                           enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             actionLabel(icon: icon, title: title, destructive: destructive)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
         .accessibilityIdentifier(identifier)
     }
 
@@ -462,15 +496,37 @@ struct LibraryView: View {
             VStack(spacing: 14) {
                 Text("Rename")
                     .font(.system(size: 19, weight: .bold, design: .rounded))
-                TextField("Title", text: $renameText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 17))
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.1)))
-                    .accessibilityIdentifier("rename.field")
+                HStack(spacing: 6) {
+                    TextField("Title", text: $renameText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 17))
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .focused($renameFocused)
+                        .accessibilityIdentifier("rename.field")
+                        .onChange(of: renameText) { _, text in
+                            if text.count > ProjectTitle.maxLength {
+                                renameText = String(text.prefix(ProjectTitle.maxLength))
+                            }
+                        }
+
+                    if !renameText.isEmpty {
+                        Button(action: { renameText = "" }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 18))
+                                .foregroundStyle(Color.white.opacity(0.55))
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear title")
+                        .accessibilityIdentifier("rename.clear")
+                    }
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 6)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.1)))
 
                 HStack(spacing: 12) {
                     Button(action: { renameFor = nil }) {
@@ -509,6 +565,10 @@ struct LibraryView: View {
             .padding(24)
             .frame(maxHeight: .infinity, alignment: .top)
             .padding(.top, 120)
+        }
+        .task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            renameFocused = true
         }
     }
 
@@ -559,6 +619,7 @@ struct VideoScreen: View {
             .accessibilityIdentifier("video.close")
         }
         .onAppear {
+            PlaybackAudio.shared.begin()
             if player == nil {
                 let created = AVPlayer(url: url)
                 player = created
@@ -567,6 +628,7 @@ struct VideoScreen: View {
         }
         .onDisappear {
             player?.pause()
+            PlaybackAudio.shared.end()
         }
     }
 }

@@ -19,23 +19,43 @@ final class PlayerLayerUIView: UIView {
         // layerClass guarantees the cast.
         return layer as! AVPlayerLayer
     }
+
+    /// Called on the main queue whenever the layer's `isReadyForDisplay` changes.
+    var onReadyForDisplay: ((Bool) -> Void)?
+    private var readyObservation: NSKeyValueObservation?
+
+    func observeReadiness() {
+        readyObservation = playerLayer.observe(.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+            let ready = layer.isReadyForDisplay
+            DispatchQueue.main.async { self?.onReadyForDisplay?(ready) }
+        }
+    }
 }
 
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     var gravity: AVLayerVideoGravity = .resizeAspect
+    /// Optional: told when the layer has a frame to show (Review reports it in its accessibility value).
+    var onReadyForDisplay: ((Bool) -> Void)?
 
     func makeUIView(context: Context) -> PlayerLayerUIView {
         let view = PlayerLayerUIView()
         view.backgroundColor = .black
         view.playerLayer.player = player
         view.playerLayer.videoGravity = gravity
+        view.onReadyForDisplay = onReadyForDisplay
+        view.observeReadiness()
         return view
     }
 
     func updateUIView(_ view: PlayerLayerUIView, context: Context) {
         if view.playerLayer.player !== player {
             view.playerLayer.player = player
+        }
+        view.onReadyForDisplay = onReadyForDisplay
+        if let callback = onReadyForDisplay {
+            let ready = view.playerLayer.isReadyForDisplay
+            DispatchQueue.main.async { callback(ready) }
         }
     }
 }
@@ -44,18 +64,23 @@ struct PlayerLayerView: UIViewRepresentable {
 enum ThumbnailCache {
     private static let memory = NSCache<NSString, UIImage>()
 
-    @MainActor
+    /// File checks, frame extraction and JPEG decoding all run off the main actor.
     static func load(source: URL, cache: URL, atMs: Int, maxDimension: Int) async -> UIImage? {
         let key = cache.path as NSString
         if let hit = memory.object(forKey: key) {
             return hit
         }
-        if !FileManager.default.fileExists(atPath: cache.path) {
-            guard FileManager.default.fileExists(atPath: source.path) else { return nil }
-            try? await AVVideoOps().thumbnail(of: source, atMs: atMs, to: cache, maxDimension: maxDimension)
+        let image: UIImage? = await Task.detached(priority: .utility) {
+            if !FileManager.default.fileExists(atPath: cache.path) {
+                guard FileManager.default.fileExists(atPath: source.path) else { return nil }
+                try? await AVVideoOps().thumbnail(of: source, atMs: atMs, to: cache, maxDimension: maxDimension)
+            }
+            guard let loaded = UIImage(contentsOfFile: cache.path) else { return nil }
+            return loaded.preparingForDisplay() ?? loaded
+        }.value
+        if let image = image {
+            memory.setObject(image, forKey: key)
         }
-        guard let image = UIImage(contentsOfFile: cache.path) else { return nil }
-        memory.setObject(image, forKey: key)
         return image
     }
 

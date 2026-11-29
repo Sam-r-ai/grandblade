@@ -435,3 +435,28 @@ final class DraftReconcilerTests: XCTestCase {
         XCTAssertEqual(r, DraftReconciliation(keep: [], missingFileRowIds: [], orphanFileNames: []))
     }
 }
+
+final class ExportSpaceAndTitleTests: XCTestCase {
+    func testShortExportsNeedTheFloor() {
+        XCTAssertEqual(ExportSpacePolicy.requiredBytes(totalMs: 10_000), 500_000_000)
+        XCTAssertEqual(ExportSpacePolicy.requiredBytes(totalMs: 0), 500_000_000)
+    }
+
+    func testLongExportsScaleWithLength() {
+        // 600 s * 1.5 MB * 2 = 1.8 GB
+        XCTAssertEqual(ExportSpacePolicy.requiredBytes(totalMs: 600_000), 1_800_000_000)
+    }
+
+    func testRoomCheckAtTheBoundary() {
+        XCTAssertTrue(ExportSpacePolicy.hasRoom(freeBytes: 500_000_000, totalMs: 1000))
+        XCTAssertFalse(ExportSpacePolicy.hasRoom(freeBytes: 499_999_999, totalMs: 1000))
+        XCTAssertFalse(ExportSpacePolicy.hasRoom(freeBytes: 1_799_999_999, totalMs: 600_000))
+        XCTAssertTrue(ExportSpacePolicy.hasRoom(freeBytes: 1_800_000_000, totalMs: 600_000))
+    }
+
+    func testTitlesAreTrimmedCappedAndNeverEmpty() {
+        XCTAssertEqual(ProjectTitle.normalized("  Hi  "), "Hi")
+        XCTAssertNil(ProjectTitle.normalized("   \n"))
+        XCTAssertEqual(ProjectTitle.normalized(String(repeating: "a", count: 150))?.count, 100)
+    }
+}

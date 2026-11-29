@@ -37,7 +37,8 @@ final class ExportFlowTests: XCTestCase {
         let store: ProjectStore
     }
 
-    private func makeParts(videoOps: (any VideoOps)? = nil, autoSave: Bool? = nil) throws -> Parts {
+    private func makeParts(videoOps: (any VideoOps)? = nil, autoSave: Bool? = nil,
+                           freeBytes: (() -> Int64)? = nil) throws -> Parts {
         let container = try Persistence.makeInMemoryContainer()
         let root = TestSupport.tempDirectory()
         let saver = FakePhotoSaver()
@@ -53,6 +54,7 @@ final class ExportFlowTests: XCTestCase {
                                           brightness: BrightnessController(screen: FakeScreen(brightness: 0.4)),
                                           projects: store,
                                           skipPermissions: true,
+                                          freeBytes: freeBytes ?? { 50_000_000_000 },
                                           videoOps: videoOps ?? AVVideoOps(),
                                           exportDefaults: defaults)
         return Parts(controller: controller, saver: saver, store: store)
@@ -195,5 +197,148 @@ final class ExportFlowTests: XCTestCase {
         let seconds = try await item.asset.load(.duration).seconds
         XCTAssertEqual(seconds * 1000, Double(ExportPlan.totalMs(for: controller.machine.segments)), accuracy: 150)
         controller.onDisappear()
+    }
+
+    // MARK: M2 fix pass
+
+    func testCompositionSegmentsFollowReorderAndTrims() async throws {
+        let parts = try makeParts()
+        let controller = parts.controller
+        try await recordAndFinish(controller, clips: 3)
+        let originals = controller.machine.segments
+        controller.trimSegment(id: originals[0].id, startMs: 100, endMs: originals[0].durationMs - 150)
+        controller.moveSegment(from: 0, to: 2)   // order is now clip 2, clip 3, clip 1
+        controller.trimSegment(id: originals[2].id, startMs: 0, endMs: originals[2].durationMs - 200)
+
+        let spans = ExportPlan.spans(for: controller.machine.segments)
+        XCTAssertEqual(spans.map { $0.fileName },
+                       [originals[1].fileName, originals[2].fileName, originals[0].fileName])
+
+        let built = try await AVVideoOps().buildComposition(controller.clipRanges(), forExport: false)
+        let segments = built.composition.tracks(withMediaType: .video)[0].segments
+        XCTAssertEqual(segments.count, spans.count)
+        var cursor = 0.0
+        for (segment, span) in zip(segments, spans) {
+            XCTAssertEqual(segment.sourceURL?.lastPathComponent, span.fileName)
+            XCTAssertEqual(segment.timeMapping.source.start.seconds, Double(span.startMs) / 1000, accuracy: 0.12)
+            XCTAssertEqual(segment.timeMapping.source.duration.seconds, Double(span.durationMs) / 1000, accuracy: 0.12)
+            XCTAssertEqual(segment.timeMapping.target.start.seconds, cursor, accuracy: 0.05)
+            cursor += segment.timeMapping.target.duration.seconds
+        }
+        // The preview item leaves the color properties unset; the export sets them.
+        XCTAssertNil(built.videoComposition.colorPrimaries)
+        let exportBuilt = try await AVVideoOps().buildComposition(controller.clipRanges(), forExport: true)
+        XCTAssertEqual(exportBuilt.videoComposition.colorPrimaries, AVVideoColorPrimaries_ITU_R_709_2)
+        controller.onDisappear()
+    }
+
+    func testExportStillPlaysAfterRawClipCleanup() async throws {
+        let parts = try makeParts()
+        let controller = parts.controller
+        try await recordAndFinish(controller, clips: 2)
+        let projectId = controller.projectId
+        controller.startExport()
+        let finished = await TestSupport.waitUntil(timeout: 90) { controller.machine.phase == .finished }
+        XCTAssertTrue(finished)
+
+        let freed = parts.store.removeRawClips(projectId: projectId)
+        XCTAssertGreaterThan(freed, 0)
+        let summary = parts.store.summaries().first { $0.id == projectId }
+        let asset = AVURLAsset(url: parts.store.exportURL(projectId: projectId))
+        let playable = try await asset.load(.isPlayable)
+        XCTAssertTrue(playable)
+        let seconds = try await asset.load(.duration).seconds
+        XCTAssertEqual(seconds * 1000, Double(summary?.durationMs ?? -1), accuracy: 100)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: parts.store.folderURL(projectId: projectId).appendingPathComponent("export.tmp.mp4").path))
+        controller.onDisappear()
+    }
+
+    func testLowFreeSpaceRefusesTheExport() async throws {
+        let parts = try makeParts(freeBytes: { 100_000_000 })
+        let controller = parts.controller
+        try await recordAndFinish(controller, clips: 1)
+        controller.startExport()
+        XCTAssertEqual(controller.machine.phase, .review)
+        XCTAssertEqual(controller.toast, "Not enough free space to export.")
+        controller.onDisappear()
+    }
+
+    func testLeavingTheScreenStopsTheExportAndSaysSoOnReturn() async throws {
+        let parts = try makeParts(videoOps: SlowMergeOps())
+        let controller = parts.controller
+        try await recordAndFinish(controller, clips: 1)
+        let folder = controller.projectURL
+        controller.startExport()
+        let exporting = await TestSupport.waitUntil(timeout: 10) {
+            if case .exporting(let progress) = controller.machine.phase { return progress > 0 }
+            return false
+        }
+        XCTAssertTrue(exporting)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("export.tmp.mp4").path))
+
+        controller.scenePhaseChanged(.background)
+        XCTAssertEqual(controller.machine.phase, .review)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("export.tmp.mp4").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("export.mp4").path))
+        XCTAssertEqual(controller.machine.segments.count, 1)
+
+        controller.scenePhaseChanged(.active)
+        XCTAssertEqual(controller.toast, "Export stopped because Grand Blade left the screen. Tap Export to try again.")
+        controller.onDisappear()
+    }
+
+    func testAnExportThatMeasuresZeroLengthFails() async throws {
+        let parts = try makeParts(videoOps: ZeroLengthOps())
+        let controller = parts.controller
+        try await recordAndFinish(controller, clips: 1)
+        let folder = controller.projectURL
+        controller.startExport()
+        let failed = await TestSupport.waitUntil(timeout: 30) { controller.toast?.hasPrefix("Export failed (") == true }
+        XCTAssertTrue(failed, "toast was \(controller.toast ?? "nil")")
+        XCTAssertEqual(controller.machine.phase, .review)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("export.mp4").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("export.tmp.mp4").path))
+        XCTAssertEqual(parts.store.summaries().filter { $0.status == .finished }.count, 0)
+        controller.onDisappear()
+    }
+
+    func testSecondSaveToPhotosWhileOneIsRunningIsIgnored() async throws {
+        let parts = try makeParts()
+        let controller = parts.controller
+        try await recordAndFinish(controller, clips: 1)
+        let projectId = controller.projectId
+        controller.startExport()
+        let finished = await TestSupport.waitUntil(timeout: 90) { controller.machine.phase == .finished }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(parts.saver.savedURLs.count, 1, "auto-save on export")
+        controller.saveProjectToPhotos(projectId)
+        controller.saveProjectToPhotos(projectId)
+        XCTAssertTrue(controller.savingProjectIds.contains(projectId))
+        let done = await TestSupport.waitUntil(timeout: 10) { controller.savingProjectIds.isEmpty }
+        XCTAssertTrue(done)
+        XCTAssertEqual(parts.saver.savedURLs.count, 2, "two quick taps save once")
+        controller.onDisappear()
+    }
+}
+
+/// Measures every export as zero length.
+private struct ZeroLengthOps: VideoOps {
+    let real = AVVideoOps()
+
+    func durationMs(of url: URL) async throws -> Int { 0 }
+    func trim(_ url: URL, startMs: Int, endMs: Int, to output: URL) async throws {
+        try await real.trim(url, startMs: startMs, endMs: endMs, to: output)
+    }
+    func merge(_ clips: [ClipRange], to output: URL, progress: @escaping (Double) -> Void) async throws {
+        try Data("empty".utf8).write(to: output)
+        progress(1)
+    }
+    func extractAudio(from url: URL, to output: URL) async throws {
+        try await real.extractAudio(from: url, to: output)
+    }
+    func thumbnail(of url: URL, atMs: Int, to output: URL, maxDimension: Int) async throws {}
+    func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem {
+        try await real.makePlayerItem(clips)
     }
 }
