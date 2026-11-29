@@ -9,13 +9,13 @@ is on TestFlight and partly checked on the owner's iPhone (see "Device results")
 for M2 to start while finishing the M1 checks; build 3 carries M2 and waits on TESTING.md
 M2.1-M2.12 plus the remaining M0/M1 rows.
 
-Latest green CI: https://github.com/Sam-r-ai/grandblade/actions/runs/46218013321 (no retries needed).
+Latest green CI: https://github.com/Sam-r-ai/grandblade/actions/runs/46223153286 (build 4, no retries needed).
 
 | Suite | Where | Result |
 |---|---|---|
-| GrandBladeCore (125 XCTest cases) | Windows (`scripts\swift-core.ps1`) and macOS CI | pass |
-| App unit tests (60) | iOS simulator, CI | pass |
-| UI tests (13, with screenshots) | iOS simulator, CI | pass |
+| GrandBladeCore (147 XCTest cases) | Windows (`scripts\swift-core.ps1`) and macOS CI | pass |
+| App unit tests (67) | iOS simulator, CI | pass |
+| UI tests (16, with screenshots) | iOS simulator, CI | pass |
 
 ## Built
 
@@ -60,7 +60,12 @@ Latest green CI: https://github.com/Sam-r-ai/grandblade/actions/runs/46218013321
 - Multi-project store; the draft you were in reopens after a kill (`project.currentId`, D25).
 - Camera X opens the Library; Review and Library are in-tree layers with the session stopped (D21).
 
-Decisions taken on top of the plan are D1-D27 in `docs/ARCHITECTURE.md`.
+**Build 4** (owner feedback on build 2)
+- The app owns the audio session; plugged-in USB/wired mics are used automatically, Bluetooth only when picked; mic pill shows the active mic and opens a picker; never switches mid-take; recording audio re-activated after an in-app interruption (D28).
+- Light panel presets: Default, Warm, Soft, Mine (D29).
+- Review: tap a clip to jump the stitched preview to it, white playhead bar under the playing clip, Play on the export-done screen (D30).
+
+Decisions taken on top of the plan are D1-D30 in `docs/ARCHITECTURE.md`.
 
 ## How it was built (2026-11-27)
 
@@ -115,10 +120,22 @@ screen recording, and one saved clip probed with ffprobe and checked frame by fr
 | M1.1 Segments, undo, discard | pass (partly) | Two segments, undo with confirmation, discard card; force-quit resume not yet shown |
 | M1.3 Mic meter | pass (idle part) | The meter shows different levels at 0:00 across screenshots, so it updates while not recording (the reviewers' main worry) |
 
-Not yet shown: brightness jump and restore (M0.6/M0.7), ring not in a ring-on clip (M0.8, true
-by construction), screen stays awake (M0.10), force-quit resume (M1.1), 10-minute take (M1.2),
-external mic (M1.3), flip and torch (M1.4/M1.5), focus/exposure (M1.6), interruptions (M1.7),
-timer and zoom (M1.8), light panel (M1.9). No bugs found so far.
+Second round (owner's notes, 2026-11-28):
+
+| Check | Result |
+|---|---|
+| M0.6/M0.7 brightness jump and restore | pass |
+| M0.10 screen stays awake | pass |
+| M1.1 force-quit resume | pass |
+| M1.2 long take with the light | partial: about 1 minute, light stayed on (10 minutes not tried) |
+| M1.3 external mic | **fail**: a DJI Mic 3 receiver on USB-C was ignored; the phone mic recorded. Cause: the capture session configured the audio session itself, which picks the built-in mic. Fixed in build 4 (D28). |
+| M1.4 flip, M1.5 torch, M1.6 focus/exposure, M1.8 timer and zoom | pass |
+| M1.7 interruptions | a call came in during a take; whether the take was kept is not yet reported; lock not tried |
+| M1.9 light panel | pass; owner asked for presets / back-to-default (build 4, D29) |
+
+Owner request: watch the clips in the app before saving, like TikTok. M2 Review plays them stitched;
+build 4 adds tap-a-clip-to-jump, a playhead bar per clip and Play on the done screen (D30).
+Not yet shown: ring not in a ring-on clip (M0.8, true by construction).
 
 ## Known risks (device-only, watch these in TESTING.md)
 

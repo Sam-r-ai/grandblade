@@ -32,13 +32,13 @@ sheet instead; the M0 and M1 checks below work the same way with either.)
 |---|---|---|
 | M1.1 | Segments and draft | Record 6 segments over about 5 minutes. Undo one (confirm). Force-quit the app (swipe it away). Reopen: the draft is there with 5 segments and the progress bar shows them. |
 | M1.2 | Long take with the light | With the light on, record one 10-minute take. The screen does not dim, the recording does not stop, and the phone does not show a heat warning. Note how warm the phone feels. |
-| M1.3 | Mic meter and external mic | The mic level meter moves when you talk, both while recording and while not recording. Plug in a wired or USB-C microphone: the meter follows it and the clip has clean sound from that mic. |
+| M1.3 | Mic meter and external mic | The mic level meter moves when you talk, both while recording and while not recording. Plug in a wired or USB-C microphone (a DJI Mic receiver counts): from build 4 the mic pill shows its name, the meter follows it, and the clip has clean sound from that mic. Tap the pill to choose a mic yourself. With AirPods connected, the pill still says iPhone unless you pick the AirPods. |
 | M1.4 | Flip | Record a segment on the front camera, flip, record one on the back camera. Flip is disabled while recording. |
 | M1.5 | Torch | On the back camera, the light button turns the LED torch on and off. Turn it on, swipe home, come back: the torch is off and the button shows off. |
 | M1.6 | Focus and exposure lock | Tap the preview to lock focus and exposure. Moving the exposure slider visibly brightens and darkens the picture. Turn the ring light on and off: the picture does not pump brighter and darker between takes. |
 | M1.7 | Interruptions | While recording, pull down Control Center and close it: the take keeps going. While recording, receive a call (or lock the phone, or swipe home): the segment so far is kept, and the app is paused, not recording, when you come back. |
 | M1.8 | Timer and zoom | The 3 s and 10 s countdowns start recording on zero. Pinch zoom and the zoom button work while recording. |
-| M1.9 | Light panel | Long-press the light button. Brightness, warmth and ring size sliders and the color swatches change the ring live. Close and reopen the app: every setting is remembered. |
+| M1.9 | Light panel | Long-press the light button. Brightness, warmth and ring size sliders and the color swatches change the ring live. Close and reopen the app: every setting is remembered. From build 4: Default puts every slider back, Warm and Soft change the ring, "Save mine" keeps your look and Mine brings it back. |
 
 ## M2 Edit, export, library
 
@@ -59,3 +59,4 @@ the first clip); Claude measures it there and nothing is uploaded anywhere.
 | M2.10 | Storage and cleanup | The Library shows free space and what Grand Blade uses. "Clean up raw clips" frees space and the finished video still plays. |
 | M2.11 | Preview sound | Flip the side switch to silent (or turn on Silent Mode). Play the clips in Review: the picture moves and you hear sound from the speaker. Go back to the camera and record a clip: the mic meter moves and the clip has sound. |
 | M2.12 | Leaving during export | Start exporting a long video and swipe home. Come back: the app says the export stopped, every clip is still in Review, and Export works again. |
+| M2.13 | Watch before export (build 4) | In Review, tap the third clip: the preview jumps to it. Play: a white bar fills under the clip that is playing. After exporting, Play on the done screen plays the video in the app. |
