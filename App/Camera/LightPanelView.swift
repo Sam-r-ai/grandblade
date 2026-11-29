@@ -29,6 +29,8 @@ struct LightPanelView: View {
                 .accessibilityIdentifier("light.close")
             }
 
+            presetRow(settings)
+
             sliderRow(title: "Brightness",
                       value: Binding(get: { controller.lightSettings.brightness },
                                      set: { v in controller.updateLight { $0.brightness = v } }),
@@ -72,6 +74,55 @@ struct LightPanelView: View {
         .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+    }
+
+    // MARK: Presets
+
+    private func presetRow(_ settings: LightSettings) -> some View {
+        HStack(spacing: 8) {
+            presetChip(title: "Default", identifier: "light.preset.default",
+                       selected: LightPresets.matches(LightPresets.look(.standard), settings)) {
+                controller.applyLightPreset(.standard)
+            }
+            presetChip(title: "Warm", identifier: "light.preset.warm",
+                       selected: LightPresets.matches(LightPresets.look(.warm), settings)) {
+                controller.applyLightPreset(.warm)
+            }
+            presetChip(title: "Soft", identifier: "light.preset.soft",
+                       selected: LightPresets.matches(LightPresets.look(.soft), settings)) {
+                controller.applyLightPreset(.soft)
+            }
+            let mine = controller.lightMine
+            presetChip(title: mine == nil ? "Save mine" : "Mine", identifier: "light.preset.mine",
+                       selected: mine.map { LightPresets.matches($0, settings) } ?? false) {
+                controller.tapLightMine()
+            }
+            if mine != nil {
+                presetChip(title: "Save", identifier: "light.preset.saveMine", selected: false) {
+                    controller.overwriteLightMine()
+                }
+            }
+        }
+    }
+
+    private func presetChip(title: String, identifier: String, selected: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .frame(maxWidth: .infinity)
+                .background(Capsule().fill(selected ? Color.white.opacity(0.9) : Color.white.opacity(0.14)))
+                .foregroundStyle(selected ? Color.black : Color.white)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(selected ? "selected" : "")
+        .accessibilityIdentifier(identifier)
     }
 
     private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>, identifier: String) -> some View {

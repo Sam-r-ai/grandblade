@@ -51,6 +51,7 @@ enum AppEnvironment {
         try? manager.removeItem(at: projects)
         LightSettingsStore().reset()
         UserDefaults.standard.removeObject(forKey: ProjectStore.currentIdKey)
+        UserDefaults.standard.removeObject(forKey: preferredInputDefaultsKey)
     }
 
     static func makeContainer() -> ModelContainer {
@@ -86,6 +87,15 @@ enum AppEnvironment {
         return AVVideoOps()
     }
 
+    /// The real session owner on a device; a fixed fake input list in the simulator and UI tests.
+    @MainActor
+    static func makeAudio() -> any AudioRouting {
+        if usesFakeEngine {
+            return FakeAudioRouting()
+        }
+        return RecordingAudio.shared
+    }
+
     @MainActor
     static func makeController(container: ModelContainer) -> RecordController {
         let projects = ProjectStore(context: container.mainContext, documentsURL: documentsURL)
@@ -95,7 +105,8 @@ enum AppEnvironment {
                                 brightness: BrightnessController(screen: LiveScreenBrightness()),
                                 projects: projects,
                                 skipPermissions: usesFakeEngine,
-                                videoOps: makeVideoOps())
+                                videoOps: makeVideoOps(),
+                                audio: makeAudio())
     }
 }
 

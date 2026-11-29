@@ -199,6 +199,129 @@ final class CameraFlowUITests: UITestBase {
         waitForGone(element("light.panel"), timeout: 10)
     }
 
+    // D28: the mic pill shows the active input; the card lists inputs (fake list under -uitest).
+    func testMicCardPicksAnInputAndAutomaticClearsIt() throws {
+        launchFresh()
+        XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
+
+        let name = element("camera.micName")
+        waitForExists(name, timeout: 15)
+        XCTAssertEqual(name.label, "iPhone")
+        XCTAssertTrue(element("camera.micLevel").exists, "the meter keeps its identifier")
+        snap("120-mic-pill-iphone")
+
+        name.tap()
+        waitForExists(element("mic.card"), timeout: 10)
+        let iPhone = app.buttons["mic.option.0"]
+        let usb = app.buttons["mic.option.1"]
+        waitForExists(iPhone, timeout: 5)
+        waitForExists(usb, timeout: 5)
+        XCTAssertEqual(iPhone.label, "iPhone")
+        XCTAssertEqual(usb.label, "USB Mic")
+        XCTAssertEqual(iPhone.value as? String, "selected")
+        XCTAssertEqual(usb.value as? String, "")
+        XCTAssertEqual(app.buttons["mic.auto"].value as? String, "selected")
+        XCTAssertTrue(app.buttons["mic.close"].exists)
+        Thread.sleep(forTimeInterval: 0.4)
+        snap("121-mic-card")
+
+        usb.tap()
+        waitForGone(element("mic.card"), timeout: 10)
+        waitForLabel(containing: "USB Mic", of: element("camera.micName"), timeout: 10)
+        Thread.sleep(forTimeInterval: 0.4)
+        snap("122-mic-pill-usb")
+
+        element("camera.micName").tap()
+        waitForExists(element("mic.card"), timeout: 10)
+        XCTAssertEqual(app.buttons["mic.option.1"].value as? String, "selected")
+        XCTAssertEqual(app.buttons["mic.auto"].value as? String, "")
+        app.buttons["mic.auto"].tap()
+        waitForGone(element("mic.card"), timeout: 10)
+        waitForLabel(containing: "iPhone", of: element("camera.micName"), timeout: 10)
+
+        // Close without a pick.
+        element("camera.micName").tap()
+        waitForExists(element("mic.card"), timeout: 10)
+        app.buttons["mic.close"].tap()
+        waitForGone(element("mic.card"), timeout: 10)
+    }
+
+    // Light presets: Default puts the sliders back, Warm / Soft move them, Mine is the user's slot.
+    func testLightPresetsResetAndMine() throws {
+        launchFresh()
+        XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
+        let light = element("camera.light")
+        XCTAssertTrue(light.waitForExistence(timeout: 15))
+        light.press(forDuration: 1.0)
+        XCTAssertTrue(element("light.panel").waitForExistence(timeout: 10))
+
+        let brightness = app.sliders["light.brightness"]
+        let warmth = app.sliders["light.warmth"]
+        let ringSize = app.sliders["light.ringSize"]
+        waitForExists(brightness, timeout: 5)
+        waitForExists(warmth, timeout: 5)
+        waitForExists(ringSize, timeout: 5)
+        waitForExists(app.buttons["light.preset.default"], timeout: 5)
+        waitForExists(app.buttons["light.preset.warm"], timeout: 5)
+        waitForExists(app.buttons["light.preset.soft"], timeout: 5)
+        XCTAssertEqual(app.buttons["light.preset.mine"].label, "Save mine")
+        XCTAssertFalse(app.buttons["light.preset.saveMine"].exists)
+
+        // Defaults of a fresh install: brightness 1.0, warmth 0, ring size 0.12 of 0.04...0.30.
+        let defaultBrightness = 1.0
+        let defaultWarmth = 0.5
+        let defaultRing = (0.12 - 0.04) / 0.26
+        XCTAssertEqual(brightness.normalizedSliderPosition, defaultBrightness, accuracy: 0.03)
+        XCTAssertEqual(warmth.normalizedSliderPosition, defaultWarmth, accuracy: 0.03)
+        XCTAssertEqual(ringSize.normalizedSliderPosition, defaultRing, accuracy: 0.03)
+        XCTAssertEqual(app.buttons["light.preset.default"].value as? String, "selected")
+
+        brightness.adjust(toNormalizedSliderPosition: 0.3)
+        warmth.adjust(toNormalizedSliderPosition: 0.9)
+        ringSize.adjust(toNormalizedSliderPosition: 0.85)
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertLessThan(brightness.normalizedSliderPosition, 0.6)
+        XCTAssertGreaterThan(warmth.normalizedSliderPosition, 0.75)
+        XCTAssertGreaterThan(ringSize.normalizedSliderPosition, 0.6)
+        XCTAssertEqual(app.buttons["light.preset.default"].value as? String, "")
+        snap("130-light-sliders-changed")
+
+        app.buttons["light.preset.default"].tap()
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(brightness.normalizedSliderPosition, defaultBrightness, accuracy: 0.03)
+        XCTAssertEqual(warmth.normalizedSliderPosition, defaultWarmth, accuracy: 0.03)
+        XCTAssertEqual(ringSize.normalizedSliderPosition, defaultRing, accuracy: 0.03)
+        XCTAssertEqual(app.buttons["light.preset.default"].value as? String, "selected")
+        snap("131-light-back-to-default")
+
+        app.buttons["light.preset.warm"].tap()
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertLessThan(warmth.normalizedSliderPosition, 0.35)
+        XCTAssertEqual(app.buttons["light.preset.warm"].value as? String, "selected")
+
+        app.buttons["light.preset.soft"].tap()
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertLessThan(brightness.normalizedSliderPosition, 0.7)
+        XCTAssertLessThan(ringSize.normalizedSliderPosition, defaultRing)
+        XCTAssertEqual(app.buttons["light.preset.soft"].value as? String, "selected")
+        snap("132-light-soft")
+
+        // Mine: empty slot saves the current look; later it applies it again.
+        brightness.adjust(toNormalizedSliderPosition: 0.2)
+        Thread.sleep(forTimeInterval: 0.3)
+        app.buttons["light.preset.mine"].tap()
+        let saveMine = app.buttons["light.preset.saveMine"]
+        waitForExists(saveMine, timeout: 5)
+        XCTAssertEqual(app.buttons["light.preset.mine"].label, "Mine")
+        app.buttons["light.preset.default"].tap()
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertEqual(brightness.normalizedSliderPosition, defaultBrightness, accuracy: 0.03)
+        app.buttons["light.preset.mine"].tap()
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertLessThan(brightness.normalizedSliderPosition, 0.45)
+        snap("133-light-mine")
+    }
+
     func testCloseOpensTheLibraryAndKeepsTheDraft() throws {
         launchFresh()
         XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))

@@ -30,11 +30,14 @@ change this file in the same commit and say why in `PROGRESS.md`.
 | D20 | The fake capture engine also writes an AAC tone track. | Lets simulator tests check that merged audio and video come out the same length (the sync proxy CI can run). |
 | D21 | The D17 covers (Review, Library, the video player) are layers inside `CameraScreen`'s root `ZStack`, not system `fullScreenCover`s; the camera layer is accessibility-hidden and non-interactive while one is up. Review, export progress and the finished screen share one layer (driven by the machine phase). | Presenting one system cover while another dismisses (export.library, delete last clip) is a known SwiftUI race; layers switch in the same update, and UI tests see exactly one screen. |
 | D22 | After a successful export the store moves to a fresh draft at once; the machine stays in `.finished` (showing the exported project) until the user picks Library or New video. `newestDraft` ignores finished projects, so a kill on that screen also reopens on a fresh draft. | The finished project can never be recorded into again, whatever the user picks. |
-| D23 | While a preview or a finished video plays (Review play-all, the trim card, the Library video screen) the audio session is set to `.playback` / `.moviePlayback`. The category, mode and options in force before are saved first and restored exactly when the cover closes and again at the top of `RecordController.start()`, before the capture session restarts. One helper owns this: `App/Services/PlaybackAudio.swift`. | The silent switch must not mute previews and sound should use the speaker. The capture session configures its own recording audio and the M1 external-mic routing must stay untouched, so Grand Blade never builds a recording configuration; it only puts back what it found. |
+| D23 | While a preview or a finished video plays (Review play-all, the trim card, the Library video screen, the export-done Play) the audio session is set to `.playback` / `.moviePlayback`. When the cover closes, and again at the top of `RecordController.start()` before the capture session restarts, `RecordingAudio` re-applies the RECORDING configuration and the preferred microphone explicitly (D28); nothing is saved and restored any more. One helper owns the playback half: `App/Services/PlaybackAudio.swift`. | The silent switch must not mute previews and sound should use the speaker. Since D28 the app owns the recording configuration, so putting back "whatever was there" is replaced by setting the one configuration we want. |
 | D24 | Export writes `export.tmp.mp4` and moves it to `export.mp4` (replacing any file) only after the encode finished and the measured duration is above zero, right before the project is marked finished. Cancel, failure or a zero-length result deletes the temp; launch reconcile deletes any leftover temp. Free space below `max(500 MB, seconds x 1.5 MB x 2)` (`ExportSpacePolicy`) refuses the export. Errors are logged with `os.Logger` (subsystem = bundle id, category `export`) and shown as "Export failed (<code>)". iOS interrupts composition exports when the app leaves the foreground even inside a background task, so going to `.background` while exporting cancels back to Review (raw clips untouched) and the next `.active` shows a toast; the progress screen says to keep the app open. | A kill or interruption can never leave a half-written `export.mp4` that looks finished; a full disk fails fast instead of mid-encode; a background interruption is explained instead of being a silent failure. |
 | D25 | The current project id is kept in `UserDefaults` under `project.currentId` whenever the store's current project changes. Launch opens that project if it still exists and is a draft, else the newest draft. | Relaunch returns to the draft the user resumed, not merely the newest one. |
 | D26 | The Review player reports its own state in the value of `review.player` (see the identifier table) and the play button is disabled until the item is ready; a failed item shows "Preview unavailable. Export still works." The preview composition leaves the BT.709 color properties unset (they are set for the export only). The player model creates its `AVPlayer` lazily, so a re-rendered parent never allocates one. | Nobody could tell why the preview was black; state and error are now visible to the user and to UI tests. |
 | D27 | The Review preview plays the composition WITHOUT a video composition when every clip shares one preferredTransform and naturalSize (always true on device, D8): the composition video track carries that transform and the player layer orients and scales it. The hand-built 1080x1920 video composition stays as the fallback for mixed transforms and is always used by the export. | On the CI simulator any AVVideoComposition on a playback item (even the system-built one) never displayed a frame, while the plain composition did. Plain playback is also cheaper. |
+| D28 | The app owns `AVAudioSession` (`App/Services/RecordingAudio.swift`); `AVCaptureSession.automaticallyConfiguresApplicationAudioSession = false`. Category `.playAndRecord`, mode `.videoRecording`, options `.defaultToSpeaker` + Bluetooth HFP (`.allowBluetoothHFP` on iOS 26, `.allowBluetooth` before), activated before the capture session runs. Which mic records is the core policy `MicPolicy.pick`: the user's saved choice (`audio.preferredInputUID`) if plugged in, else USB > wired headset mic > built-in. **Bluetooth is never picked automatically** (AirPods must not silently take over the recording mic); only when the user chose it. The app maps `availableInputs` (`USBAudio` -> usb, `MicrophoneWired` -> wired, `BluetoothHFP`/`BluetoothLE` -> bluetooth, `MicrophoneBuiltIn` -> builtIn) and calls `setPreferredInput` at setup, on `routeChangeNotification` (new / old device only), after a media-services reset, and when playback ends. **Never during a take**: a choice made mid-take is saved at once and applied when the take stops; if iOS itself drops a device mid-take (unplug) it falls back by itself. The simulator and `-uitest` use `FakeAudioRouting` (iPhone + "USB Mic", the latter of a kind the policy does not pick on its own). | In the automatic mode iOS configures the session for the built-in mic and ignores USB, wired and Bluetooth inputs (owner check M1.3: a DJI Mic 3 on USB-C was ignored). |
+| D29 | Light presets: `LightPresets` in the core. Default = `LightSettings.default` (what a fresh install gets); Warm = brightness 1.0, warmth -0.6; Soft = brightness 0.55, neutral, ring inset 0.09 (a slightly smaller ring). Applying a preset keeps the light's on/off state and persists like the sliders. "Mine" is a slot in `UserDefaults` key `light.mine` (JSON `LightSettings`, on/off state never stored): empty = the chip reads "Save mine" and saves the current look, filled = it applies, and a small "Save" button overwrites it. | The owner changed settings and wanted a way back to default, plus a place for his own look. |
+| D30 | Review: tapping a clip selects it and seeks the stitched preview to that clip's start (`PreviewTimeline.startMs`, from the cumulative trimmed lengths of `ExportPlan.spans`); zero tolerance, so a paused preview shows that clip's first frame and a playing one keeps playing. While the preview plays, the clip under the playhead (`PreviewTimeline.position`) shows a thin progress bar along the bottom of its cell; the selection never changes by itself. The export-done screen has a Play button (`export.play`) that opens the finished file in `VideoScreen`. | The owner wants to watch the clips in the app, stitched and one by one. |
 
 ## Module boundary
 
@@ -262,6 +265,43 @@ Transition rules (tests must cover every line):
   `.exporting` -> `.finished`. `exportFailed()` in `.exporting` -> `.review`.
   `cancelExport()` in `.exporting` -> `.review`, `[.cancelExport]`.
 - Every event not listed for the current phase returns `[]` and changes nothing.
+
+### MicPolicy.swift (D28)
+```swift
+public enum MicKind: String, Codable, Sendable, CaseIterable { case usb, wired, bluetooth, builtIn, other }
+public struct MicInput: Equatable, Sendable, Identifiable { public var uid: String; public var name: String; public var kind: MicKind }
+public enum MicPolicy {
+    /// Saved choice if present, else usb > wired > builtIn. Never bluetooth/other automatically.
+    public static func pick(inputs: [MicInput], savedUID: String?) -> MicInput?
+    /// AVAudioSession.Port raw value -> kind ("USBAudio", "MicrophoneWired", "BluetoothHFP", "MicrophoneBuiltIn").
+    public static func kind(forPortType portType: String) -> MicKind
+    /// Drops a trailing " Microphone", truncates with an ellipsis.
+    public static func shortName(_ name: String, maxLength: Int = 12) -> String
+}
+```
+
+### LightPresets.swift (D29)
+```swift
+public enum LightPreset: String, CaseIterable, Codable, Sendable { case standard, warm, soft }
+public enum MineResult: Equatable, Sendable { case saved(LightSettings), applied(LightSettings) }
+public enum LightPresets {
+    public static func look(_ preset: LightPreset) -> LightSettings
+    public static func apply(_ preset: LightPreset, to current: LightSettings) -> LightSettings   // keeps isOn
+    public static func tapMine(saved: LightSettings?, current: LightSettings) -> MineResult
+    public static func overwriteMine(current: LightSettings) -> LightSettings
+    public static func matches(_ look: LightSettings, _ settings: LightSettings) -> Bool         // ignores isOn
+}
+```
+
+### PreviewTimeline.swift (D30)
+```swift
+public struct PreviewPosition: Equatable, Sendable { public var index: Int; public var fraction: Double }
+public enum PreviewTimeline {
+    public static func startOffsetsMs(durationsMs: [Int]) -> [Int]
+    public static func startMs(ofClip index: Int, durationsMs: [Int]) -> Int
+    public static func position(atMs ms: Int, durationsMs: [Int]) -> PreviewPosition?
+}
+```
 
 ### LightSettings.swift
 ```swift
@@ -498,7 +538,11 @@ audio track are allowed (silence for that span).
 | `camera.segmentBar` | Segmented progress bar (M1) |
 | `camera.ring` | The light ring (exists only while the light is on, front camera) |
 | `camera.toast` | Transient status message (e.g. "Saved to Photos") |
-| `camera.micLevel` | Mic level meter (M1) |
+| `camera.micLevel` | Mic level meter (M1); lives inside the mic pill |
+| `camera.micName` | D28: the mic pill's name button; label = the active input's full name (e.g. `"iPhone"`, `"DJI Mic 3"`); tap opens the mic card |
+| `mic.card`, `mic.close` | D28: the in-view microphone list; its close button |
+| `mic.option.<i>` | D28: input `i`; label = input name, value `"selected"` for the active one, else `""`; picking saves the choice and closes the card |
+| `mic.auto` | D28: Automatic (clears the saved choice); value `"selected"` while no choice is saved |
 | `camera.countdown` | Countdown overlay number (M1) |
 | `undo.confirm`, `undo.cancel` | Buttons in the in-view undo confirmation card (M1) |
 | `discard.confirm`, `discard.cancel` | Buttons in the in-view "discard draft" card opened by `camera.close` (M1) |
@@ -510,8 +554,11 @@ audio track are allowed (silence for that span).
 | `light.brightness`, `light.warmth`, `light.ringSize` | Light panel sliders (M1) |
 | `light.power` | Light on/off toggle in the panel (M1) |
 | `light.swatch.<id>` | Swatch buttons, e.g. `light.swatch.rose` (M1) |
+| `light.preset.default`, `light.preset.warm`, `light.preset.soft` | D29: preset chips above the sliders; value `"selected"` while the settings show that look |
+| `light.preset.mine`, `light.preset.saveMine` | D29: label `"Save mine"` while the slot is empty (tap saves), `"Mine"` once set (tap applies); `saveMine` is the small "Save" button, shown only once the slot is set |
 | `camera.openSettings` | "Open Settings" button on the permission-denied screen |
 | `review.toast` | Status message inside Review |
+| `export.play` | D30: Play button on the finished screen; opens `video.screen` |
 | `review.player`, `review.playAll` | M2: player area; play-all-in-order toggle (value `"playing"` / `"paused"`) |
 | `review.clip.<i>` | M2: clip thumbnail at 0-based position `i` in the strip; value = trimmed length, e.g. `"0:03"`; selected one has the `.isSelected` trait |
 | `review.moveEarlier`, `review.moveLater`, `review.trim`, `review.deleteClip` | M2: actions for the selected clip |
@@ -538,7 +585,7 @@ audio track are allowed (silence for that span).
 | `rename.clear` | M2 fix pass: xmark button inside the rename field (shown while the field has text) |
 | `library.item.<i>` label/hint | M2 fix pass: the label is exactly the project title; the creation date is the accessibility hint |
 
-Persisted keys: `project.currentId` (D25), `export.autoSaveToPhotos` (D16), `light.settings.v1`.
+Persisted keys: `project.currentId` (D25), `export.autoSaveToPhotos` (D16), `light.settings.v1`, `light.mine` (D29), `audio.preferredInputUID` (D28).
 
 ### Files on the phone
 `Documents/projects/<projectId>/` holds `seg_<n>.mov`, `export.mp4` (written as `export.tmp.mp4` first, D24), `thumb.jpg`,

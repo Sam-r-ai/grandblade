@@ -33,6 +33,7 @@ struct CameraScreen: View {
         .animation(.easeInOut(duration: 0.25), value: ringOn)
         .animation(.easeInOut(duration: 0.2), value: controller.showLightPanel)
         .animation(.easeInOut(duration: 0.15), value: controller.showUndoCard)
+        .animation(.easeInOut(duration: 0.15), value: controller.showMicCard)
         .animation(.easeInOut(duration: 0.2), value: controller.reviewVisible)
         .animation(.easeInOut(duration: 0.2), value: controller.showLibrary)
         .task {
@@ -83,6 +84,11 @@ struct CameraScreen: View {
                             LightPanelView(controller: controller)
                         }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    if controller.showMicCard {
+                        MicCardView(controller: controller)
+                            .transition(.opacity)
                     }
 
                     if controller.showUndoCard {

@@ -94,7 +94,17 @@ final class EditFlowUITests: UITestBase {
         XCTAssertTrue(element("export.share").exists)
         XCTAssertTrue(element("export.library").exists)
         XCTAssertTrue(element("export.newVideo").exists)
+        XCTAssertTrue(element("export.play").exists)
         snap("77-export-done")
+
+        // Play opens the finished video on the full-screen video screen.
+        app.buttons["export.play"].tap()
+        waitForExists(element("video.screen"), timeout: 10)
+        Thread.sleep(forTimeInterval: 1.0)
+        snap("77b-export-play-video")
+        app.buttons["video.close"].tap()
+        waitForGone(element("video.screen"), timeout: 10)
+        waitForExists(element("export.done"), timeout: 10)
 
         // Library on Finished.
         openFinishedLibrary()
@@ -104,6 +114,53 @@ final class EditFlowUITests: UITestBase {
         XCTAssertTrue(element("library.storage").exists)
         Thread.sleep(forTimeInterval: 0.8)
         snap("78-library-finished")
+    }
+
+    // (a2) tapping a clip selects it and jumps the stitched preview to where that clip starts
+    func testTappingAClipSeeksThePreview() throws {
+        launchFresh()
+        XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
+        recordSegments(3)
+        openReview()
+        for index in 0..<3 {
+            waitForExists(element("review.clip.\(index)"), timeout: 15)
+        }
+        let player = element("review.player")
+        waitForExists(player, timeout: 10)
+        waitForValue(beginningWith: "ready-frame", of: player, timeout: 45)
+        let play = app.buttons["review.playAll"]
+        waitForEnabled(play, true, timeout: 30)
+
+        // Clip lengths are shown as whole seconds (floored), so this sum never overshoots.
+        let firstTwo = clockSeconds(element("review.clip.0").value as? String ?? "")
+            + clockSeconds(element("review.clip.1").value as? String ?? "")
+        let target = Double(firstTwo) - 0.3
+
+        XCTAssertLessThan(playerSeconds(player.value as? String ?? "") ?? 0, 0.5)
+        element("review.clip.2").tap()
+        var seconds = 0.0
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            seconds = playerSeconds(player.value as? String ?? "") ?? 0
+            if seconds >= target { break }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        XCTAssertGreaterThanOrEqual(seconds, target, "preview did not jump: t=\(seconds), wanted >= \(target)")
+        XCTAssertTrue(element("review.clip.2").isSelected)
+        Thread.sleep(forTimeInterval: 0.6)
+        snap("140-review-jumped-to-clip-3")
+
+        // While it plays, tapping an earlier clip jumps back and keeps playing.
+        play.tap()
+        waitForValue("playing", of: play, timeout: 5)
+        element("review.clip.0").tap()
+        Thread.sleep(forTimeInterval: 0.3)
+        let back = playerSeconds(player.value as? String ?? "") ?? 99
+        XCTAssertLessThan(back, max(1.2, target), "tapping clip 1 jumps back to the start")
+        XCTAssertEqual(play.value as? String, "playing")
+        snap("141-review-playing-clip-1")
+        play.tap()
+        waitForValue("paused", of: play, timeout: 5)
     }
 
     // (b) library: empty drafts after export, rename, delete

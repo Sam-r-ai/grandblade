@@ -121,6 +121,25 @@ final class ReviewPlayerModel {
         }
     }
 
+    /// Jumps to `seconds` in the stitched timeline. Playing keeps playing; paused shows that frame.
+    /// Ignored until the item is ready.
+    func seek(toSeconds seconds: Double) {
+        guard isReady, seconds.isFinite else { return }
+        let target = max(0, seconds)
+        currentSeconds = (target * 10).rounded() / 10
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            guard finished else { return }
+            Task { @MainActor in
+                guard let self = self else { return }
+                let now = self.player.currentTime().seconds
+                if now.isFinite {
+                    self.currentSeconds = (now * 10).rounded() / 10
+                }
+            }
+        }
+    }
+
     func layerReadyChanged(_ ready: Bool) {
         if layerReady != ready {
             layerReady = ready
@@ -374,7 +393,8 @@ struct ReviewView: View {
     private func clipCell(index: Int, segment: SegmentInfo) -> some View {
         let selected = selectedIndex == index
         let folder = controller.projects.projectURL
-        return Button(action: { selectedId = segment.id }) {
+        let progress = playbackFraction(forClip: index)
+        return Button(action: { selectClip(index: index, id: segment.id) }) {
             ZStack(alignment: .bottomLeading) {
                 ClipThumbnail(source: folder.appendingPathComponent(segment.fileName),
                               cache: folder.appendingPathComponent(ThumbnailCache.clipThumbnailName(forSegmentFile: segment.fileName)))
@@ -397,6 +417,16 @@ struct ReviewView: View {
                     .frame(width: 70, height: 116, alignment: .topLeading)
             }
             .frame(width: 70, height: 116)
+            .overlay(alignment: .bottomLeading) {
+                if let fraction = progress {
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.white.opacity(0.28))
+                        Rectangle().fill(AppTheme.accent)
+                            .frame(width: 70 * CGFloat(fraction))
+                    }
+                    .frame(width: 70, height: 4)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(selected ? AppTheme.accent : Color.white.opacity(0.12), lineWidth: selected ? 3 : 1))
@@ -415,6 +445,27 @@ struct ReviewView: View {
         .accessibilityValue(Formatting.duration(ms: segment.trimmedDurationMs))
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
         .accessibilityIdentifier("review.clip.\(index)")
+    }
+
+    /// Trimmed length of every clip in play order (the same spans the preview and export use).
+    private var spanDurationsMs: [Int] {
+        ExportPlan.spans(for: segments).map { $0.durationMs }
+    }
+
+    /// Selects the clip and moves the preview to where it starts in the stitched timeline.
+    private func selectClip(index: Int, id: UUID) {
+        selectedId = id
+        let startMs = PreviewTimeline.startMs(ofClip: index, durationsMs: spanDurationsMs)
+        model.seek(toSeconds: Double(startMs) / 1000)
+    }
+
+    /// While the preview plays: how far the playhead is through this clip (nil for other clips).
+    private func playbackFraction(forClip index: Int) -> Double? {
+        guard model.isPlaying,
+              let position = PreviewTimeline.position(atMs: Int((model.currentSeconds * 1000).rounded()),
+                                                      durationsMs: spanDurationsMs),
+              position.index == index else { return nil }
+        return position.fraction
     }
 
     // MARK: Actions
@@ -559,6 +610,7 @@ struct ExportProgressView: View {
 /// Shown after a successful export.
 struct ExportDoneView: View {
     let controller: RecordController
+    @State private var showVideo = false
 
     var body: some View {
         let finished = controller.finishedExport
@@ -612,6 +664,19 @@ struct ExportDoneView: View {
             Spacer(minLength: 0)
 
             VStack(spacing: 10) {
+                if finished != nil {
+                    Button(action: { showVideo = true }) {
+                        Label("Play", systemImage: "play.fill")
+                            .font(.system(size: 17, weight: .semibold, design: .rounded))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Capsule().fill(Color.white.opacity(0.14)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("export.play")
+                }
+
                 if let finished = finished {
                     ShareLink(item: finished.url) {
                         Label("Share", systemImage: "square.and.arrow.up")
@@ -649,5 +714,12 @@ struct ExportDoneView: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
+        .accessibilityHidden(showVideo)
+        .overlay {
+            if showVideo, let finished = finished {
+                VideoScreen(url: finished.url, onClose: { showVideo = false })
+                    .transition(.opacity)
+            }
+        }
     }
 }

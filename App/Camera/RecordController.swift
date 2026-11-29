@@ -53,6 +53,14 @@ final class RecordController {
 
     var showUndoCard: Bool = false
     var showLightPanel: Bool = false
+    /// D28: the in-view microphone chooser.
+    var showMicCard: Bool = false
+    private(set) var micInputs: [MicInput] = []
+    private(set) var micActive: MicInput?
+    /// The user's saved choice (nil = Automatic).
+    private(set) var micPreferredUID: String?
+    /// The user's own light look (nil until saved).
+    private(set) var lightMine: LightSettings?
 
     /// D17: the Library is a full-screen cover over the Camera.
     private(set) var showLibrary: Bool = false
@@ -71,6 +79,7 @@ final class RecordController {
 
     @ObservationIgnored private let photoSaver: any PhotoSaving
     @ObservationIgnored private let lightStore: LightSettingsStore
+    @ObservationIgnored private let audio: any AudioRouting
     @ObservationIgnored private let brightness: BrightnessController
     @ObservationIgnored let projects: ProjectStore
     @ObservationIgnored let videoOps: any VideoOps
@@ -106,7 +115,9 @@ final class RecordController {
          freeBytes: @escaping () -> Int64 = { StorageInfo.freeBytes() },
          storageCheckInterval: TimeInterval = 5,
          videoOps: any VideoOps = AVVideoOps(),
-         exportDefaults: UserDefaults = .standard) {
+         exportDefaults: UserDefaults = .standard,
+         audio: any AudioRouting = FakeAudioRouting()) {
+        self.audio = audio
         self.videoOps = videoOps
         self.exportDefaults = exportDefaults
         self.engine = engine
@@ -119,8 +130,12 @@ final class RecordController {
         self.skipPermissions = skipPermissions
         self.machine = RecorderMachine(camera: .front)
         self.lightSettings = lightStore.load()
+        self.lightMine = lightStore.loadMine()
+        self.micPreferredUID = audio.preferredUID
 
         startConsumers()
+        audio.onRouteChange = { [weak self] in self?.micRouteChanged() }
+        refreshMic()
     }
 
     // MARK: Derived
@@ -186,6 +201,7 @@ final class RecordController {
     func start() async {
         // D23: put the audio session back exactly as it was before any preview played.
         PlaybackAudio.shared.end()
+        prepareAudioForRecording()
         cameraVisible = true
         UIApplication.shared.isIdleTimerDisabled = true
 
@@ -247,6 +263,7 @@ final class RecordController {
             if cameraVisible {
                 UIApplication.shared.isIdleTimerDisabled = true
                 if engineReady {
+                    prepareAudioForRecording()
                     engine.start()
                 } else if permission != .checking {
                     Task { await self.start() }
@@ -709,6 +726,77 @@ final class RecordController {
         return lower < upper ? lower...upper : 0...0
     }
 
+    // MARK: Microphone (D28)
+
+    /// Session configuration, then the pick, before the capture session runs. Never mid-take.
+    private func prepareAudioForRecording() {
+        guard !machine.isRecording else { return }
+        audio.activateForRecording()
+        audio.applyPreferredInput()
+        refreshMic()
+    }
+
+    private func refreshMic() {
+        micInputs = audio.inputs
+        micActive = audio.activeInput
+        micPreferredUID = audio.preferredUID
+    }
+
+    /// A device came or went, or media services reset. A take in progress keeps whatever iOS
+    /// does (a pulled cable falls back by itself); the pick is re-applied when the take stops.
+    private func micRouteChanged() {
+        if !machine.isRecording {
+            audio.applyPreferredInput()
+        }
+        refreshMic()
+    }
+
+    /// The take stopped: the pick that had to wait is applied now.
+    private func applyMicAfterTake() {
+        guard !machine.isRecording else { return }
+        audio.applyPreferredInput()
+        refreshMic()
+    }
+
+    func openMicCard() {
+        refreshMic()
+        showMicCard = true
+    }
+
+    /// `nil` = Automatic. Saved at once; applied now unless a take is recording, then at stop.
+    func chooseMic(uid: String?) {
+        audio.preferredUID = uid
+        showMicCard = false
+        if !machine.isRecording {
+            audio.applyPreferredInput()
+        }
+        refreshMic()
+    }
+
+    // MARK: Light presets
+
+    func applyLightPreset(_ preset: LightPreset) {
+        updateLight { settings in settings = LightPresets.apply(preset, to: settings) }
+    }
+
+    /// The "Mine" chip: saves the current look when the slot is empty, applies it otherwise.
+    func tapLightMine() {
+        switch LightPresets.tapMine(saved: lightMine, current: lightSettings) {
+        case .saved(let stored):
+            lightMine = stored
+            lightStore.saveMine(stored)
+        case .applied(let next):
+            updateLight { settings in settings = next }
+        }
+    }
+
+    /// The small "Save" button next to a filled "Mine".
+    func overwriteLightMine() {
+        let stored = LightPresets.overwriteMine(current: lightSettings)
+        lightMine = stored
+        lightStore.saveMine(stored)
+    }
+
     // MARK: Light and brightness
 
     /// Tap on the light button: the ring on the front camera, the torch on the back.
@@ -915,10 +1003,12 @@ final class RecordController {
             perform(machine.captureFinished(fileName: segment.url.lastPathComponent,
                                             durationMs: segment.durationMs))
             endFinalizeBackgroundTask()
+            applyMicAfterTake()
         case .segmentFailed(let url, _):
             perform(machine.captureFailed(fileName: url.lastPathComponent))
             showToast("Recording failed")
             endFinalizeBackgroundTask()
+            applyMicAfterTake()
         case .interruptionBegan:
             interruptCapture()
         case .interruptionEnded:

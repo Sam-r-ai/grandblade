@@ -51,6 +51,9 @@ final class CaptureSessionController: NSObject, AVCaptureFileOutputRecordingDele
         self.events = events
         self.levels = levels
         super.init()
+        // D28: the app owns AVAudioSession (RecordingAudio). In the automatic mode iOS configures it
+        // for the built-in mic and ignores USB, wired and Bluetooth inputs.
+        session.automaticallyConfiguresApplicationAudioSession = false
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(sessionWasInterrupted(_:)),
                            name: AVCaptureSession.wasInterruptedNotification, object: session)

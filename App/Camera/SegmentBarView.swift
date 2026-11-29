@@ -43,16 +43,29 @@ struct SegmentBarView: View {
     }
 }
 
-/// Small mic level meter.
+/// Small mic pill: the active input's short name and the level meter. Tapping it opens the
+/// microphone card (D28).
 struct MicMeterView: View {
     let controller: RecordController
     let ringOn: Bool
 
     var body: some View {
         let level = max(0, min(1, controller.audioLevel))
+        let fullName = controller.micActive?.name ?? "iPhone"
         HStack(spacing: 6) {
             Image(systemName: "mic.fill")
                 .font(.system(size: 11, weight: .semibold))
+                .accessibilityHidden(true)
+            Button(action: { controller.openMicCard() }) {
+                Text(MicPolicy.shortName(fullName))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(fullName)
+            .accessibilityHint("Choose the microphone")
+            .accessibilityIdentifier("camera.micName")
             ZStack(alignment: .leading) {
                 Capsule().fill(CameraTheme.ink(ringOn).opacity(0.25))
                 GeometryReader { proxy in
@@ -61,14 +74,16 @@ struct MicMeterView: View {
                         .frame(width: max(2, proxy.size.width * CGFloat(level)))
                 }
             }
-            .frame(width: 44, height: 5)
+            .frame(width: 36, height: 5)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Microphone level")
+            .accessibilityValue("\(Int((level * 100).rounded()))%")
+            .accessibilityIdentifier("camera.micLevel")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .controlPill(Capsule(), ringOn: ringOn)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Microphone level")
-        .accessibilityValue("\(Int((level * 100).rounded()))%")
-        .accessibilityIdentifier("camera.micLevel")
+        .contentShape(Capsule())
+        .onTapGesture { controller.openMicCard() }
     }
 }
