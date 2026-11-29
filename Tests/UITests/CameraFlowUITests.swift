@@ -1,70 +1,7 @@
 import XCTest
 
 @MainActor
-final class CameraFlowUITests: XCTestCase {
-    private var app: XCUIApplication!
-
-    /// First launch of a test: wipes the UI-test store, project folders and light settings.
-    private func launchFresh() {
-        continueAfterFailure = false
-        app = XCUIApplication()
-        app.launchArguments = ["-uitest", "-uitest-reset"]
-        app.launch()
-    }
-
-    /// Relaunch keeping everything (draft resume, remembered light settings).
-    private func relaunchKeepingState() {
-        app.terminate()
-        app = XCUIApplication()
-        app.launchArguments = ["-uitest"]
-        app.launch()
-    }
-
-    private func element(_ identifier: String) -> XCUIElement {
-        return app.descendants(matching: .any).matching(identifier: identifier).firstMatch
-    }
-
-    private func snap(_ name: String) {
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
-
-    private func waitForValue(_ expected: String, of element: XCUIElement, timeout: TimeInterval) {
-        let predicate = NSPredicate(format: "value == %@", expected)
-        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
-        let result = XCTWaiter().wait(for: [expectation], timeout: timeout)
-        XCTAssertEqual(result, .completed, "Expected value \(expected) for \(element.identifier)")
-    }
-
-    private func waitForGone(_ element: XCUIElement, timeout: TimeInterval) {
-        let predicate = NSPredicate(format: "exists == false")
-        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
-        let result = XCTWaiter().wait(for: [expectation], timeout: timeout)
-        XCTAssertEqual(result, .completed, "Expected \(element.identifier) to disappear")
-    }
-
-    private func waitForEnabled(_ element: XCUIElement, _ enabled: Bool, timeout: TimeInterval) {
-        let predicate = NSPredicate(format: "isEnabled == %@", NSNumber(value: enabled))
-        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
-        let result = XCTWaiter().wait(for: [expectation], timeout: timeout)
-        XCTAssertEqual(result, .completed, "Expected enabled=\(enabled) for \(element.identifier)")
-    }
-
-    /// Records one segment of about 1.2 s and waits until the count reaches `expectedCount`.
-    private func recordSegment(expectedCount: Int) {
-        let record = app.buttons["camera.record"]
-        XCTAssertTrue(record.waitForExistence(timeout: 30))
-        waitForValue("idle", of: record, timeout: 15)
-        record.tap()
-        waitForValue("recording", of: record, timeout: 30)
-        Thread.sleep(forTimeInterval: 1.2)
-        record.tap()
-        // The count only advances once the machine is back at rest, which implies "idle".
-        waitForValue(String(expectedCount), of: element("camera.segmentCount"), timeout: 20)
-    }
-
+final class CameraFlowUITests: UITestBase {
     func testRecordOneClipAndToggleLight() throws {
         launchFresh()
 
@@ -262,25 +199,26 @@ final class CameraFlowUITests: XCTestCase {
         waitForGone(element("light.panel"), timeout: 10)
     }
 
-    func testDiscardDraft() throws {
+    func testCloseOpensTheLibraryAndKeepsTheDraft() throws {
         launchFresh()
         XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
 
         let close = app.buttons["camera.close"]
         XCTAssertTrue(close.waitForExistence(timeout: 15))
-        XCTAssertFalse(close.isEnabled, "nothing to discard yet")
+        XCTAssertTrue(close.isEnabled, "close is always available")
 
         recordSegment(expectedCount: 1)
-
-        waitForEnabled(close, true, timeout: 10)
         close.tap()
-        let confirm = app.buttons["discard.confirm"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["discard.cancel"].exists)
-        snap("50-discard-card")
-        confirm.tap()
-        waitForValue("0", of: element("camera.segmentCount"), timeout: 10)
-        snap("51-discarded")
+        XCTAssertTrue(element("library.screen").waitForExistence(timeout: 10))
+        waitForGone(element("camera.screen"), timeout: 10)
+        snap("50-library-from-close")
+
+        app.buttons["library.close"].tap()
+        waitForGone(element("library.screen"), timeout: 10)
+        XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 10))
+        waitForValue("1", of: element("camera.segmentCount"), timeout: 10)
+        waitForValue("idle", of: app.buttons["camera.record"], timeout: 15)
+        snap("51-back-on-camera-draft-kept")
     }
 
     func testDoneOpensReviewAndBackReturns() throws {
@@ -288,20 +226,16 @@ final class CameraFlowUITests: XCTestCase {
         XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 30))
 
         recordSegment(expectedCount: 1)
-
-        let done = app.buttons["camera.done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 10))
-        waitForEnabled(done, true, timeout: 10)
-        done.tap()
-        XCTAssertTrue(element("review.screen").waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["review.saveAll"].exists)
+        openReview()
+        XCTAssertTrue(element("review.clip.0").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["review.export"].exists)
         Thread.sleep(forTimeInterval: 0.5)
         snap("60-review")
 
         app.buttons["review.back"].tap()
         waitForGone(element("review.screen"), timeout: 10)
         XCTAssertTrue(element("camera.screen").waitForExistence(timeout: 10))
-        waitForValue("idle", of: app.buttons["camera.record"], timeout: 10)
+        waitForValue("idle", of: app.buttons["camera.record"], timeout: 15)
         snap("61-back-on-camera")
     }
 }

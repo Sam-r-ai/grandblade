@@ -28,6 +28,8 @@ change this file in the same commit and say why in `PROGRESS.md`.
 | D18 | Export always re-encodes through an `AVMutableVideoComposition` (1080x1920, 30 fps, BT.709 color properties, H.264 via `AVAssetExportPreset1920x1080`), never passthrough. Audio and video of each clip are inserted with one shared time range (timescale 600), so the two tracks cannot drift apart over many clips. Raw clips stay until the user runs cleanup. | Frame-accurate trims, uniform SDR output for any editor, audio in sync on long videos (the M2 check). |
 | D19 | Reorder by dragging in the clip strip, plus Move earlier / Move later buttons for the selected clip. Trim with two sliders (start, end) over the clip's filmstrip. | Drag is what the plan asks; the buttons and sliders keep it accessible and drivable by UI tests. |
 | D20 | The fake capture engine also writes an AAC tone track. | Lets simulator tests check that merged audio and video come out the same length (the sync proxy CI can run). |
+| D21 | The D17 covers (Review, Library, the video player) are layers inside `CameraScreen`'s root `ZStack`, not system `fullScreenCover`s; the camera layer is accessibility-hidden and non-interactive while one is up. Review, export progress and the finished screen share one layer (driven by the machine phase). | Presenting one system cover while another dismisses (export.library, delete last clip) is a known SwiftUI race; layers switch in the same update, and UI tests see exactly one screen. |
+| D22 | After a successful export the store moves to a fresh draft at once; the machine stays in `.finished` (showing the exported project) until the user picks Library or New video. `newestDraft` ignores finished projects, so a kill on that screen also reopens on a fresh draft. | The finished project can never be recorded into again, whatever the user picks. |
 
 ## Module boundary
 
@@ -472,6 +474,7 @@ audio track are allowed (silence for that span).
 |---|---|
 | `-uitest` | Fake capture engine, fake Photos saver (records success, no prompt), permissions skipped, separate on-disk store `uitest.store` (so a relaunch can test draft resume). |
 | `-uitest-reset` | With `-uitest`: before anything loads, delete the uitest store, every project folder, and reset light settings to default. Used on the first launch of each UI test. |
+| `-uitest-slow-export` | With `-uitest`: the export waits about 4 s (progress 5% to 40%) before running the real merge, so the cancel test never races a fast export. |
 
 ### Accessibility identifiers (UI tests depend on these exact strings)
 | Identifier | Element |
@@ -522,6 +525,8 @@ audio track are allowed (silence for that span).
 | `item.open`, `item.rename`, `item.save`, `item.share`, `item.delete` | M2: actions card for one Library item (save/share only for finished videos) |
 | `rename.field`, `rename.save`, `delete.confirm`, `delete.cancel` | M2: rename card; delete confirmation card |
 | `video.screen`, `video.close` | M2: full-screen player for a finished video |
+| `trim.cancel`, `rename.cancel` | M2: cancel buttons of the trim card and the rename card |
+| `library.toast` | M2: status message inside the Library (e.g. "Saved to Photos") |
 
 ### Files on the phone
 `Documents/projects/<projectId>/` holds `seg_<n>.mov`, `export.mp4`, `thumb.jpg`,

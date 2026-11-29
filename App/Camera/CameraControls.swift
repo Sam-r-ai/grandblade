@@ -72,7 +72,7 @@ struct CameraControls: View {
     }
 
     private var closeButton: some View {
-        Button(action: { controller.requestDiscard() }) {
+        Button(action: { controller.openLibrary() }) {
             Image(systemName: "xmark")
                 .font(.system(size: 15, weight: .bold))
                 .frame(width: 40, height: 40)
@@ -80,9 +80,8 @@ struct CameraControls: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!controller.canClose)
-        .opacity(controller.canClose ? 1 : 0.35)
         .accessibilityLabel("Close")
+        .accessibilityHint("Opens your Library; this draft is kept")
         .accessibilityIdentifier("camera.close")
     }
 

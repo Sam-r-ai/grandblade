@@ -13,6 +13,8 @@ protocol VideoOps {
     func merge(_ clips: [ClipRange], to output: URL, progress: @escaping (Double) -> Void) async throws
     func extractAudio(from url: URL, to output: URL) async throws          // .m4a
     func thumbnail(of url: URL, atMs: Int, to output: URL, maxDimension: Int) async throws  // JPEG
+    /// M2: the same composition merge() exports, as a playable item for "play all".
+    func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem
 }
 
 enum VideoOpsError: Error {
@@ -59,6 +61,31 @@ struct AVVideoOps: VideoOps {
     // MARK: Merge
 
     func merge(_ clips: [ClipRange], to output: URL, progress: @escaping (Double) -> Void) async throws {
+        let built = try await buildComposition(clips)
+
+        guard let session = AVAssetExportSession(asset: built.composition, presetName: AVAssetExportPreset1920x1080) else {
+            throw VideoOpsError.exportUnavailable
+        }
+        try prepareOutput(output)
+        session.outputURL = output
+        session.outputFileType = .mp4
+        session.videoComposition = built.videoComposition
+        session.shouldOptimizeForNetworkUse = true
+        try await runExport(session, progress: progress)
+    }
+
+    /// The same composition merge() exports, as a playable item (D18).
+    func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem {
+        let built = try await buildComposition(clips)
+        let item = AVPlayerItem(asset: built.composition)
+        item.videoComposition = built.videoComposition
+        return item
+    }
+
+    /// Shared by merge and makePlayerItem. Per clip ONE time range (timescale 600) drives both the
+    /// video and the audio insert at the same cursor, so the tracks cannot drift apart (D18).
+    private func buildComposition(_ clips: [ClipRange]) async throws -> (composition: AVMutableComposition,
+                                                                          videoComposition: AVMutableVideoComposition) {
         guard !clips.isEmpty else { throw VideoOpsError.invalidRange }
 
         let composition = AVMutableComposition()
@@ -78,19 +105,25 @@ struct AVVideoOps: VideoOps {
             let sourceVideoTracks = try await asset.loadTracks(withMediaType: .video)
             guard let source = sourceVideoTracks.first else { throw VideoOpsError.noVideoTrack }
 
-            let start = CMTime(value: Int64(clip.startMs), timescale: 1000)
-            let duration = CMTime(value: Int64(clip.endMs - clip.startMs), timescale: 1000)
-            let range = CMTimeRange(start: start, duration: duration)
+            let requested = CMTimeRange(start: CMTime(seconds: Double(clip.startMs) / 1000, preferredTimescale: 600),
+                                        end: CMTime(seconds: Double(clip.endMs) / 1000, preferredTimescale: 600))
+            let videoSpan = try await source.load(.timeRange)
+            let range = CMTimeRangeGetIntersection(requested, otherRange: videoSpan)
+            guard range.duration.isValid, range.duration.seconds > 0 else { throw VideoOpsError.invalidRange }
 
             try videoTrack.insertTimeRange(range, of: source, at: cursor)
 
             let sourceAudioTracks = try await asset.loadTracks(withMediaType: .audio)
             if let sourceAudio = sourceAudioTracks.first {
-                if audioTrack == nil {
-                    audioTrack = composition.addMutableTrack(withMediaType: .audio,
-                                                             preferredTrackID: kCMPersistentTrackID_Invalid)
+                let audioSpan = try await sourceAudio.load(.timeRange)
+                let audioRange = CMTimeRangeGetIntersection(range, otherRange: audioSpan)
+                if audioRange.duration.isValid, audioRange.duration.seconds > 0 {
+                    if audioTrack == nil {
+                        audioTrack = composition.addMutableTrack(withMediaType: .audio,
+                                                                 preferredTrackID: kCMPersistentTrackID_Invalid)
+                    }
+                    try audioTrack?.insertTimeRange(audioRange, of: sourceAudio, at: cursor)
                 }
-                try audioTrack?.insertTimeRange(range, of: sourceAudio, at: cursor)
             }
 
             let preferred = try await source.load(.preferredTransform)
@@ -101,27 +134,21 @@ struct AVVideoOps: VideoOps {
             layer.setTransform(transform, at: cursor)
 
             let instruction = AVMutableVideoCompositionInstruction()
-            instruction.timeRange = CMTimeRange(start: cursor, duration: duration)
+            instruction.timeRange = CMTimeRange(start: cursor, duration: range.duration)
             instruction.layerInstructions = [layer]
             instructions.append(instruction)
 
-            cursor = CMTimeAdd(cursor, duration)
+            cursor = CMTimeAdd(cursor, range.duration)
         }
 
         let videoComposition = AVMutableVideoComposition()
         videoComposition.renderSize = target
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
         videoComposition.instructions = instructions
-
-        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPreset1920x1080) else {
-            throw VideoOpsError.exportUnavailable
-        }
-        try prepareOutput(output)
-        session.outputURL = output
-        session.outputFileType = .mp4
-        session.videoComposition = videoComposition
-        session.shouldOptimizeForNetworkUse = true
-        try await runExport(session, progress: progress)
+        videoComposition.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+        videoComposition.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+        videoComposition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        return (composition, videoComposition)
     }
 
     /// Source track's preferredTransform, then an aspect-fill scale and centering into `target`.
@@ -217,5 +244,41 @@ struct AVVideoOps: VideoOps {
             session.cancelExport()
         })
         progress?(1.0)
+    }
+}
+
+/// UI tests only (`-uitest-slow-export`): holds the export in progress for about four seconds
+/// before running the real merge, so the cancel button can be tested deterministically.
+struct SlowStartVideoOps: VideoOps {
+    let real = AVVideoOps()
+
+    func durationMs(of url: URL) async throws -> Int {
+        return try await real.durationMs(of: url)
+    }
+
+    func trim(_ url: URL, startMs: Int, endMs: Int, to output: URL) async throws {
+        try await real.trim(url, startMs: startMs, endMs: endMs, to: output)
+    }
+
+    func merge(_ clips: [ClipRange], to output: URL, progress: @escaping (Double) -> Void) async throws {
+        for step in 1...8 {
+            try await Task.sleep(nanoseconds: 500_000_000)
+            progress(Double(step) / 20.0)
+        }
+        try await real.merge(clips, to: output, progress: { value in
+            progress(0.4 + value * 0.6)
+        })
+    }
+
+    func extractAudio(from url: URL, to output: URL) async throws {
+        try await real.extractAudio(from: url, to: output)
+    }
+
+    func thumbnail(of url: URL, atMs: Int, to output: URL, maxDimension: Int) async throws {
+        try await real.thumbnail(of: url, atMs: atMs, to: output, maxDimension: maxDimension)
+    }
+
+    func makePlayerItem(_ clips: [ClipRange]) async throws -> AVPlayerItem {
+        return try await real.makePlayerItem(clips)
     }
 }

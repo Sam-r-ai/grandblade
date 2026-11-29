@@ -2,7 +2,23 @@ import Foundation
 import Observation
 import SwiftUI
 import UIKit
+import AVFoundation
 import GrandBladeCore
+
+/// Which Library tab is showing.
+enum LibraryTab: String {
+    case drafts, finished
+}
+
+/// The export the user just made, shown on the finished screen.
+struct FinishedExport: Equatable {
+    let projectId: UUID
+    let url: URL
+    let title: String
+    let durationMs: Int
+    let sizeBytes: Int64
+    var savedToPhotos: Bool
+}
 
 enum CameraPermission: Equatable {
     case checking
@@ -32,8 +48,16 @@ final class RecordController {
     private(set) var isFlipping: Bool = false
 
     var showUndoCard: Bool = false
-    var showDiscardCard: Bool = false
     var showLightPanel: Bool = false
+
+    /// D17: the Library is a full-screen cover over the Camera.
+    private(set) var showLibrary: Bool = false
+    var libraryTab: LibraryTab = .drafts
+    /// Bumped whenever stored projects or clips change, so the Library and Review can reload.
+    private(set) var dataRevision: Int = 0
+    private(set) var finishedExport: FinishedExport?
+    /// False once the export has been written and only bookkeeping remains.
+    private(set) var exportCancellable: Bool = true
 
     let engine: any CaptureEngine
 
@@ -42,7 +66,12 @@ final class RecordController {
     @ObservationIgnored private let photoSaver: any PhotoSaving
     @ObservationIgnored private let lightStore: LightSettingsStore
     @ObservationIgnored private let brightness: BrightnessController
-    @ObservationIgnored private let projects: ProjectStore
+    @ObservationIgnored let projects: ProjectStore
+    @ObservationIgnored let videoOps: any VideoOps
+    @ObservationIgnored private let exportDefaults: UserDefaults
+    @ObservationIgnored private var exportTask: Task<Void, Never>?
+    @ObservationIgnored private var exportGeneration = 0
+    @ObservationIgnored private var exportBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private let skipPermissions: Bool
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var levelTask: Task<Void, Never>?
@@ -67,7 +96,11 @@ final class RecordController {
          projects: ProjectStore,
          skipPermissions: Bool = false,
          freeBytes: @escaping () -> Int64 = { StorageInfo.freeBytes() },
-         storageCheckInterval: TimeInterval = 5) {
+         storageCheckInterval: TimeInterval = 5,
+         videoOps: any VideoOps = AVVideoOps(),
+         exportDefaults: UserDefaults = .standard) {
+        self.videoOps = videoOps
+        self.exportDefaults = exportDefaults
         self.engine = engine
         self.freeBytes = freeBytes
         self.storageCheckInterval = storageCheckInterval
@@ -111,14 +144,6 @@ final class RecordController {
         return false
     }
 
-    /// Discarding is only possible when nothing is being captured.
-    var canDiscard: Bool {
-        return machine.phase == .idle || machine.phase == .paused
-    }
-
-    /// Close (discard draft) needs something to discard and nothing being captured.
-    var canClose: Bool { canDiscard && segmentCount > 0 }
-
     var canChangeTimer: Bool {
         return countdownSecondsLeft == nil && !machine.isRecording
     }
@@ -126,6 +151,17 @@ final class RecordController {
     var canFlip: Bool { machine.canFlip && !isFlipping }
 
     var isInReview: Bool { machine.phase == .review }
+
+    /// Review, the export progress and the finished screen share one full-screen cover.
+    var reviewVisible: Bool {
+        switch machine.phase {
+        case .review, .exporting, .finished: return true
+        default: return false
+        }
+    }
+
+    /// While any cover is up the capture session is stopped.
+    var coverUp: Bool { showLibrary || reviewVisible }
 
     nonisolated static func monotonicMs() -> Int64 {
         return Int64(ProcessInfo.processInfo.systemUptime * 1000)
@@ -265,18 +301,6 @@ final class RecordController {
         perform(machine.undoLast())
     }
 
-    func requestDiscard() {
-        guard canDiscard, segmentCount > 0 else { return }
-        showDiscardCard = true
-    }
-
-    func confirmDiscard() {
-        showDiscardCard = false
-        perform(machine.discardAll())
-        projects.discardDraft()
-        machine.restore(segments: [], camera: machine.camera)
-    }
-
     func finish() {
         perform(machine.finish())
     }
@@ -286,26 +310,280 @@ final class RecordController {
         perform(machine.returnToCamera())
     }
 
-    /// Placeholder for the M1 review sheet: puts every clip in Photos.
-    func saveAllToPhotos() {
-        let urls = machine.segments.map { projectURL.appendingPathComponent($0.fileName) }
+    // MARK: Navigation (D17)
+
+    /// Camera close: opens the Library; the draft is kept.
+    func openLibrary(tab: LibraryTab? = nil) {
+        guard !reviewVisible else { return }
+        interruptCapture()
+        libraryTab = tab ?? .drafts
+        showLibrary = true
+    }
+
+    func closeLibrary() {
+        showLibrary = false
+    }
+
+    /// Called when a cover goes up: stops the session, restores brightness and the idle timer.
+    /// A take that is still finalizing is allowed to finish before the session stops.
+    func coverPresented() {
+        let wasFinalizing = machine.isRecording || countdownSecondsLeft != nil
+        if wasFinalizing {
+            interruptCapture()
+        }
+        cameraVisible = false
+        UIApplication.shared.isIdleTimerDisabled = exportBackgroundTask != .invalid
+        turnTorchOff()
+        brightness.restore()
+        if wasFinalizing {
+            Task { [weak self] in
+                for _ in 0..<100 {
+                    guard let self = self, self.machine.isRecording else { break }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                guard let self = self, !self.cameraVisible else { return }
+                self.engine.stop()
+            }
+        } else {
+            engine.stop()
+        }
+    }
+
+    /// `library.newVideo`: a fresh draft on Camera (the current one stays in the Library if it has clips).
+    func newVideoFromLibrary() {
+        startNewDraft()
+        showLibrary = false
+    }
+
+    // MARK: Projects (M2)
+
+    private var canSwitchProject: Bool {
+        switch machine.phase {
+        case .idle, .paused, .finished: return true
+        default: return false
+        }
+    }
+
+    /// Starts a fresh draft and loads it into the machine. A draft with clips stays in the Library.
+    func startNewDraft() {
+        guard canSwitchProject else { return }
+        projects.startNewDraft()
+        machine.restore(segments: projects.segments(), camera: machine.camera)
+        finishedExport = nil
+        dataRevision += 1
+    }
+
+    /// Restores another draft into the machine (resume from the Library, M2.8).
+    func switchToProject(_ id: UUID) {
+        guard canSwitchProject else { return }
+        guard projects.openProject(id: id) else { return }
+        machine.restore(segments: projects.segments(), camera: machine.camera)
+        finishedExport = nil
+        dataRevision += 1
+    }
+
+    func renameProject(_ id: UUID, to title: String) -> Bool {
+        let ok = projects.rename(projectId: id, to: title)
+        dataRevision += 1
+        return ok
+    }
+
+    func deleteProject(_ id: UUID) {
+        let wasCurrent = id == projects.projectId
+        projects.deleteProject(id: id)
+        if wasCurrent {
+            // Camera starts a fresh draft.
+            machine.restore(segments: [], camera: machine.camera)
+        }
+        dataRevision += 1
+    }
+
+    func saveProjectToPhotos(_ id: UUID) {
+        let url = projects.exportURL(projectId: id)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            showToast("The video file is missing")
+            return
+        }
         let saver = photoSaver
         Task {
-            var saved = 0
-            for url in urls {
-                do {
-                    try await saver.saveVideo(at: url)
-                    saved += 1
-                } catch {
-                    continue
-                }
-            }
-            if saved == urls.count {
-                self.showToast(saved == 1 ? "Saved 1 clip to Photos" : "Saved \(saved) clips to Photos")
-            } else {
+            do {
+                try await saver.saveVideo(at: url)
+                self.projects.setSavedToPhotos(true, projectId: id)
+                self.dataRevision += 1
+                self.showToast("Saved to Photos")
+            } catch {
                 self.showToast("Could not save to Photos")
             }
         }
+    }
+
+    /// Removes the raw clips of every finished project (their export stays). Returns bytes freed.
+    @discardableResult
+    func cleanUpRawClips() -> Int64 {
+        var freed: Int64 = 0
+        for item in projects.summaries() where item.status == .finished {
+            freed += projects.removeRawClips(projectId: item.id)
+        }
+        dataRevision += 1
+        return freed
+    }
+
+    // MARK: Review edits (M2)
+
+    func moveSegment(from: Int, to: Int) {
+        perform(machine.moveSegment(fromIndex: from, toIndex: to))
+    }
+
+    func trimSegment(id: UUID, startMs: Int, endMs: Int) {
+        perform(machine.trimSegment(id: id, startMs: startMs, endMs: endMs))
+    }
+
+    func deleteSegment(id: UUID) {
+        perform(machine.deleteSegment(id: id))
+    }
+
+    func clipRanges() -> [ClipRange] {
+        let folder = projects.projectURL
+        return ExportPlan.spans(for: machine.segments).map {
+            ClipRange(url: folder.appendingPathComponent($0.fileName), startMs: $0.startMs, endMs: $0.endMs)
+        }
+    }
+
+    /// "Play all": the composition the export would produce, as a player item.
+    func makePlayerItem() async throws -> AVPlayerItem {
+        return try await videoOps.makePlayerItem(clipRanges())
+    }
+
+    // MARK: Export (D18)
+
+    var exportProgress: Double {
+        if case .exporting(let progress) = machine.phase { return progress }
+        return 0
+    }
+
+    func startExport() {
+        guard machine.phase == .review, ExportPlan.totalMs(for: machine.segments) > 0 else { return }
+        perform(machine.startExport())
+    }
+
+    func cancelExport() {
+        guard exportCancellable else { return }
+        perform(machine.cancelExport())
+    }
+
+    private func beginExport() {
+        let clips = clipRanges()
+        let folder = projects.projectURL
+        let output = folder.appendingPathComponent(ProjectFiles.exportFileName)
+        let thumbURL = folder.appendingPathComponent(ProjectFiles.thumbnailFileName)
+        let exportedId = projects.projectId
+        let ops = videoOps
+        exportGeneration += 1
+        let generation = exportGeneration
+        exportCancellable = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        beginExportBackgroundTask()
+        exportTask?.cancel()
+        exportTask = Task { [weak self] in
+            do {
+                try await ops.merge(clips, to: output, progress: { value in
+                    Task { @MainActor in
+                        guard let self = self, self.exportGeneration == generation else { return }
+                        self.machine.exportProgressed(value)
+                    }
+                })
+                try Task.checkCancellation()
+                guard let self = self, self.exportGeneration == generation else { return }
+                self.exportCancellable = false
+                try? await ops.thumbnail(of: output, atMs: 1000, to: thumbURL, maxDimension: 720)
+                let durationMs = (try? await ops.durationMs(of: output)) ?? 0
+                let attributes = try? FileManager.default.attributesOfItem(atPath: output.path)
+                let sizeBytes = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+                await self.finishExport(projectId: exportedId, output: output, durationMs: durationMs,
+                                        sizeBytes: sizeBytes, generation: generation)
+            } catch {
+                // A user cancel bumps the generation first, so only real failures get here.
+                guard let self = self, self.exportGeneration == generation else { return }
+                try? FileManager.default.removeItem(at: output)
+                self.exportCancellable = true
+                self.endExportBackgroundTask()
+                if case .exporting = self.machine.phase {
+                    self.machine.exportFailed()
+                    self.showToast("Export failed")
+                }
+            }
+        }
+    }
+
+    private func finishExport(projectId: UUID, output: URL, durationMs: Int, sizeBytes: Int64, generation: Int) async {
+        let title = projects.project.title
+        projects.markFinished(exportFile: ProjectFiles.exportFileName, durationMs: durationMs, sizeBytes: sizeBytes)
+        let autoSave = (exportDefaults.object(forKey: "export.autoSaveToPhotos") as? Bool) ?? true
+        var saved = false
+        if autoSave {
+            do {
+                try await photoSaver.saveVideo(at: output)
+                saved = true
+            } catch {
+                saved = false
+            }
+        }
+        if saved {
+            projects.setSavedToPhotos(true, projectId: projectId)
+        }
+        finishedExport = FinishedExport(projectId: projectId, url: output, title: title,
+                                        durationMs: durationMs, sizeBytes: sizeBytes,
+                                        savedToPhotos: saved)
+        // Whatever the user picks next, the Camera uses a fresh draft: the finished project
+        // is never recorded into again.
+        projects.startNewDraft()
+        machine.exportFinished()
+        exportCancellable = true
+        endExportBackgroundTask()
+        dataRevision += 1
+        if autoSave && !saved {
+            showToast("Could not save to Photos")
+        }
+    }
+
+    private func abortExportTask() {
+        exportGeneration += 1
+        exportTask?.cancel()
+        exportTask = nil
+        try? FileManager.default.removeItem(at: projects.projectURL.appendingPathComponent(ProjectFiles.exportFileName))
+        endExportBackgroundTask()
+    }
+
+    /// Leaves the finished screen for a fresh Camera (the store already moved to a new draft).
+    func leaveFinished() {
+        guard machine.phase == .finished else { return }
+        finishedExport = nil
+        machine.restore(segments: projects.segments(), camera: machine.camera)
+        dataRevision += 1
+    }
+
+    /// `export.library`: the Library on the Finished tab.
+    func openFinishedInLibrary() {
+        leaveFinished()
+        libraryTab = .finished
+        showLibrary = true
+    }
+
+    private func beginExportBackgroundTask() {
+        guard exportBackgroundTask == .invalid else { return }
+        exportBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "export") { [weak self] in
+            Task { @MainActor in
+                self?.endExportBackgroundTask()
+            }
+        }
+    }
+
+    private func endExportBackgroundTask() {
+        if exportBackgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(exportBackgroundTask)
+            exportBackgroundTask = .invalid
+        }
+        UIApplication.shared.isIdleTimerDisabled = cameraVisible
     }
 
     // MARK: Zoom, focus, exposure
@@ -427,10 +705,20 @@ final class RecordController {
             case .deleteFile(let fileName):
                 let url = projectURL.appendingPathComponent(fileName)
                 try? FileManager.default.removeItem(at: url)
+                projects.removeThumbnailCaches(forSegmentFile: fileName)
             case .saveSegment(let segment):
                 projects.addSegment(segment)
+                dataRevision += 1
             case .removeSegment(let id):
                 projects.removeSegment(id: id)
+                dataRevision += 1
+            case .updateSegment(let segment):
+                projects.updateSegment(segment)
+                dataRevision += 1
+            case .beginExport:
+                beginExport()
+            case .cancelExport:
+                abortExportTask()
             case .switchCamera:
                 startFlip()
             case .warnLowStorage:
@@ -439,8 +727,6 @@ final class RecordController {
                 showToast("Not enough storage to record")
             case .discardedTooShort:
                 showToast("Too short, not saved")
-            default:
-                break
             }
         }
         syncCountdownTask()

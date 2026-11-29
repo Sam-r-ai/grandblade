@@ -78,6 +78,13 @@ enum AppEnvironment {
         return PhotoLibrarySaver()
     }
 
+    static func makeVideoOps() -> any VideoOps {
+        if ProcessInfo.processInfo.arguments.contains("-uitest-slow-export") {
+            return SlowStartVideoOps()
+        }
+        return AVVideoOps()
+    }
+
     @MainActor
     static func makeController(container: ModelContainer) -> RecordController {
         let projects = ProjectStore(context: container.mainContext, documentsURL: documentsURL)
@@ -86,7 +93,8 @@ enum AppEnvironment {
                                 lightStore: LightSettingsStore(),
                                 brightness: BrightnessController(screen: LiveScreenBrightness()),
                                 projects: projects,
-                                skipPermissions: usesFakeEngine)
+                                skipPermissions: usesFakeEngine,
+                                videoOps: makeVideoOps())
     }
 }
 

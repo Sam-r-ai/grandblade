@@ -149,7 +149,7 @@ final class RecordControllerTests: XCTestCase {
         controller.onDisappear()
     }
 
-    func testDiscardClearsRowsAndFolderAndStartsANewDraft() async throws {
+    func testDeletingTheCurrentDraftClearsRowsAndFolderAndStartsANewDraft() async throws {
         let parts = try makeController()
         let controller = parts.controller
         await controller.start()
@@ -157,11 +157,8 @@ final class RecordControllerTests: XCTestCase {
         let oldId = controller.projectId
         let oldFolder = controller.projectURL
 
-        controller.requestDiscard()
-        XCTAssertTrue(controller.showDiscardCard)
-        controller.confirmDiscard()
+        controller.deleteProject(oldId)
 
-        XCTAssertFalse(controller.showDiscardCard)
         XCTAssertEqual(controller.machine.segments.count, 0)
         XCTAssertEqual(controller.machine.phase, .idle)
         XCTAssertEqual(parts.store.segments().count, 0)
@@ -359,20 +356,63 @@ final class RecordControllerTests: XCTestCase {
         XCTAssertTrue(second.controller.lightSettings.isOn)
     }
 
-    // MARK: close
+    // MARK: close and library
 
-    func testCloseNeedsASegment() async throws {
+    func testCloseOpensTheLibraryStopsTheCameraAndRestartsOnReturn() async throws {
         let parts = try makeController()
         let controller = parts.controller
         await controller.start()
-        XCTAssertFalse(controller.canClose)
-        controller.requestDiscard()
-        XCTAssertFalse(controller.showDiscardCard)
+        XCTAssertTrue(controller.engine.isRunning)
+        XCTAssertFalse(controller.coverUp)
 
+        // Close is available with nothing recorded: the draft is simply kept.
+        controller.openLibrary()
+        XCTAssertTrue(controller.showLibrary)
+        XCTAssertTrue(controller.coverUp)
+        controller.coverPresented()
+        XCTAssertFalse(controller.engine.isRunning)
+
+        controller.closeLibrary()
+        XCTAssertFalse(controller.coverUp)
+        await controller.start()
+        XCTAssertTrue(controller.engine.isRunning)
+        controller.onDisappear()
+    }
+
+    func testSwitchToProjectRestoresThatDraftIntoTheMachine() async throws {
+        let parts = try makeController()
+        let controller = parts.controller
+        await controller.start()
         try await recordSegment(controller, seconds: 0.7, expected: 1)
-        XCTAssertTrue(controller.canClose)
-        controller.requestDiscard()
-        XCTAssertTrue(controller.showDiscardCard)
+        let firstId = controller.projectId
+        let firstFile = controller.machine.segments[0].fileName
+
+        controller.startNewDraft()
+        XCTAssertNotEqual(controller.projectId, firstId)
+        XCTAssertEqual(controller.machine.phase, .idle)
+        try await recordSegment(controller, seconds: 0.7, expected: 1)
+        try await recordSegment(controller, seconds: 0.7, expected: 2)
+        let secondId = controller.projectId
+
+        controller.switchToProject(firstId)
+        XCTAssertEqual(controller.projectId, firstId)
+        XCTAssertEqual(controller.machine.segments.map { $0.fileName }, [firstFile])
+        XCTAssertEqual(controller.machine.phase, .paused)
+
+        controller.switchToProject(secondId)
+        XCTAssertEqual(controller.machine.segments.count, 2)
+        XCTAssertEqual(parts.store.libraryItems(status: .draft).count, 2)
+        controller.onDisappear()
+    }
+
+    func testStartNewDraftReusesAnEmptyDraft() async throws {
+        let parts = try makeController()
+        let controller = parts.controller
+        await controller.start()
+        let id = controller.projectId
+        controller.startNewDraft()
+        XCTAssertEqual(controller.projectId, id, "a blank draft is reused, not piled up")
+        XCTAssertEqual(parts.store.summaries().count, 1)
         controller.onDisappear()
     }
 }

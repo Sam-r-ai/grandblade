@@ -1,6 +1,7 @@
 import AVFoundation
 import UIKit
 import CoreVideo
+import CoreMedia
 import GrandBladeCore
 
 /// Animated stand-in for the camera preview (simulator and UI tests).
@@ -79,6 +80,10 @@ final class FakeSegmentWriter: @unchecked Sendable {
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    /// D20: a 440 Hz tone (-20 dBFS) as AAC mono 48 kHz, timed from the same clock as the video.
+    private var audioInput: AVAssetWriterInput?
+    private var audioSamplesWritten: Int64 = 0
+    private static let sampleRate = 48_000
     private var timer: DispatchSourceTimer?
     private var frameCount = 0
     private var lastPts = CMTime.invalid
@@ -113,6 +118,18 @@ final class FakeSegmentWriter: @unchecked Sendable {
             throw FakeWriterError.setupFailed("Cannot add the video input")
         }
         w.add(videoInput)
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: FakeSegmentWriter.sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 64_000
+        ]
+        let toneInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+        toneInput.expectsMediaDataInRealTime = true
+        if w.canAdd(toneInput) {
+            w.add(toneInput)
+            self.audioInput = toneInput
+        }
         self.writer = w
         self.input = videoInput
         self.adaptor = pixelAdaptor
@@ -138,6 +155,70 @@ final class FakeSegmentWriter: @unchecked Sendable {
         if finished { return }
         let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
         appendFrame(pts: CMTime(seconds: elapsed, preferredTimescale: 600))
+        appendAudio(upTo: elapsed)
+    }
+
+    /// Must run on `queue`. Writes the tone from the last written sample up to `seconds`.
+    private func appendAudio(upTo seconds: Double) {
+        guard let audio = audioInput, writer.status == .writing else { return }
+        let target = Int64(seconds * Double(FakeSegmentWriter.sampleRate))
+        let count = Int(target - audioSamplesWritten)
+        guard count > 0, audio.isReadyForMoreMediaData else { return }
+        guard let buffer = makeToneBuffer(startSample: audioSamplesWritten, count: count) else { return }
+        if audio.append(buffer) {
+            audioSamplesWritten += Int64(count)
+        }
+    }
+
+    private func makeToneBuffer(startSample: Int64, count: Int) -> CMSampleBuffer? {
+        var asbd = AudioStreamBasicDescription(mSampleRate: Float64(FakeSegmentWriter.sampleRate),
+                                               mFormatID: kAudioFormatLinearPCM,
+                                               mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+                                               mBytesPerPacket: 2,
+                                               mFramesPerPacket: 1,
+                                               mBytesPerFrame: 2,
+                                               mChannelsPerFrame: 1,
+                                               mBitsPerChannel: 16,
+                                               mReserved: 0)
+        var format: CMAudioFormatDescription?
+        guard CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil,
+                                             magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                                             formatDescriptionOut: &format) == noErr, let formatDescription = format else {
+            return nil
+        }
+        // -20 dBFS is 0.1 of full scale.
+        let amplitude = 0.1 * Double(Int16.max)
+        let rate = Double(FakeSegmentWriter.sampleRate)
+        var samples = [Int16](repeating: 0, count: count)
+        for index in 0..<count {
+            let phase = 2 * Double.pi * 440 * Double(startSample + Int64(index)) / rate
+            samples[index] = Int16(amplitude * sin(phase))
+        }
+        let byteCount = count * 2
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+                                                 blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+                                                 offsetToData: 0, dataLength: byteCount,
+                                                 flags: kCMBlockBufferAssureMemoryNowFlag,
+                                                 blockBufferOut: &block) == kCMBlockBufferNoErr, let blockBuffer = block else {
+            return nil
+        }
+        let copied = samples.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blockBuffer,
+                                                 offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        guard copied == kCMBlockBufferNoErr else { return nil }
+        var sampleBuffer: CMSampleBuffer?
+        let status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: formatDescription,
+            sampleCount: count,
+            presentationTimeStamp: CMTime(value: startSample, timescale: Int32(FakeSegmentWriter.sampleRate)),
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer)
+        return status == noErr ? sampleBuffer : nil
     }
 
     /// Must run on `queue`.
@@ -226,6 +307,16 @@ final class FakeSegmentWriter: @unchecked Sendable {
                     attempts += 1
                 }
                 self.appendFrame(pts: endTime)
+            }
+            if self.audioInput != nil {
+                var audioAttempts = 0
+                while audioAttempts < 20 {
+                    self.appendAudio(upTo: elapsed)
+                    if self.audioSamplesWritten >= Int64(elapsed * Double(FakeSegmentWriter.sampleRate)) - 1 { break }
+                    Thread.sleep(forTimeInterval: 0.01)
+                    audioAttempts += 1
+                }
+                self.audioInput?.markAsFinished()
             }
             self.input.markAsFinished()
             self.writer.endSession(atSourceTime: endTime)

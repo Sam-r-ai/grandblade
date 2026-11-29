@@ -12,6 +12,50 @@ struct CameraScreen: View {
         let ready = controller.permission == .granted && controller.engineError == nil
 
         ZStack {
+            cameraLayers(ringOn: ringOn, ready: ready)
+                .accessibilityHidden(controller.coverUp)
+                .allowsHitTesting(!controller.coverUp)
+
+            if controller.reviewVisible {
+                ReviewView(controller: controller)
+                    .transition(.opacity)
+                    .zIndex(1)
+            }
+            if controller.showLibrary {
+                LibraryView(controller: controller)
+                    .transition(.opacity)
+                    .zIndex(2)
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(true)
+        .preferredColorScheme(.dark)
+        .animation(.easeInOut(duration: 0.25), value: ringOn)
+        .animation(.easeInOut(duration: 0.2), value: controller.showLightPanel)
+        .animation(.easeInOut(duration: 0.15), value: controller.showUndoCard)
+        .animation(.easeInOut(duration: 0.2), value: controller.reviewVisible)
+        .animation(.easeInOut(duration: 0.2), value: controller.showLibrary)
+        .task {
+            await controller.start()
+        }
+        .onDisappear {
+            controller.onDisappear()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            controller.scenePhaseChanged(newPhase)
+        }
+        .onChange(of: controller.coverUp) { _, up in
+            if up {
+                controller.coverPresented()
+            } else {
+                Task { await controller.start() }
+            }
+        }
+    }
+
+    /// The camera itself: preview, controls and the cards that belong to it.
+    private func cameraLayers(ringOn: Bool, ready: Bool) -> some View {
+        ZStack {
             Color.black
                 .ignoresSafeArea()
                 .accessibilityElement()
@@ -41,46 +85,11 @@ struct CameraScreen: View {
                                 onConfirm: { controller.confirmUndo() },
                                 onCancel: { controller.showUndoCard = false })
                 }
-
-                if controller.showDiscardCard {
-                    ConfirmCard(title: "Discard this draft?",
-                                message: "All clips in this draft will be deleted.",
-                                confirmTitle: "Discard",
-                                confirmIdentifier: "discard.confirm",
-                                cancelIdentifier: "discard.cancel",
-                                onConfirm: { controller.confirmDiscard() },
-                                onCancel: { controller.showDiscardCard = false })
-                }
             } else if controller.permission == .denied {
                 DeniedView(action: { controller.openSettings() })
             } else if let message = controller.engineError {
                 MessageView(text: message)
             }
-        }
-        .background(Color.black.ignoresSafeArea())
-        .statusBarHidden(true)
-        .preferredColorScheme(.dark)
-        .animation(.easeInOut(duration: 0.25), value: ringOn)
-        .animation(.easeInOut(duration: 0.2), value: controller.showLightPanel)
-        .animation(.easeInOut(duration: 0.15), value: controller.showUndoCard)
-        .animation(.easeInOut(duration: 0.15), value: controller.showDiscardCard)
-        .sheet(isPresented: Binding(
-            get: { controller.isInReview },
-            set: { presented in
-                if !presented {
-                    controller.returnToCamera()
-                }
-            })) {
-            ReviewPlaceholderView(controller: controller)
-        }
-        .task {
-            await controller.start()
-        }
-        .onDisappear {
-            controller.onDisappear()
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            controller.scenePhaseChanged(newPhase)
         }
     }
 

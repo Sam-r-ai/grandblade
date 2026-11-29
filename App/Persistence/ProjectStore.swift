@@ -2,7 +2,26 @@ import Foundation
 import SwiftData
 import GrandBladeCore
 
-/// Owns the current draft project: its database rows and its folder in Documents.
+/// One row of the Library: a draft or a finished project, ready to display.
+struct ProjectSummary: Identifiable, Equatable {
+    let id: UUID
+    let title: String
+    let createdAt: Date
+    let status: ProjectStatus
+    let durationMs: Int
+    let sizeBytes: Int64
+    let savedToPhotos: Bool
+    let segmentCount: Int
+    let exportExists: Bool
+    let rawClipsKept: Bool
+    /// File name of the first clip in order (its frame is the draft's thumbnail).
+    let firstSegmentFile: String?
+    /// Bytes cleanup would free (finished projects with an export only).
+    let reclaimableBytes: Int64
+}
+
+/// Owns the current project (usually a draft): its database rows and its folder in Documents,
+/// and knows every other project for the Library.
 /// Every change is saved immediately so a force-quit right after a stop loses nothing.
 @MainActor
 final class ProjectStore {
@@ -35,7 +54,7 @@ final class ProjectStore {
 
     // MARK: Rows
 
-    /// The draft's segments, in order.
+    /// The current project's segments, in order.
     func segments() -> [SegmentInfo] {
         let sorted = project.segments.sorted { $0.order < $1.order }
         return sorted.map { $0.info }
@@ -48,6 +67,15 @@ final class ProjectStore {
         save()
     }
 
+    /// Persists a changed order or trim (M2).
+    func updateSegment(_ info: SegmentInfo) {
+        guard let record = project.segments.first(where: { $0.id == info.id }) else { return }
+        record.order = info.order
+        record.trimStartMs = info.trimStartMs
+        record.trimEndMs = info.trimEndMs
+        save()
+    }
+
     func removeSegment(id: UUID) {
         let matches = project.segments.filter { $0.id == id }
         for record in matches {
@@ -56,14 +84,232 @@ final class ProjectStore {
         save()
     }
 
-    /// Deletes the draft (rows and folder) and starts a fresh one in a new folder.
+    /// Deletes the current project (rows and folder) and starts a fresh draft in a new folder.
     func discardDraft() {
-        let oldFolder = projectURL
-        context.delete(project)
-        save()
-        try? FileManager.default.removeItem(at: oldFolder)
+        deleteProject(id: project.id)
+    }
+
+    // MARK: Multi-project (M2)
+
+    /// Default title, e.g. "Video, Nov 28, 2:41 PM".
+    static func defaultTitle(for date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.dateFormat = "MMM d, h:mm a"
+        return "Video, " + formatter.string(from: date)
+    }
+
+    private func allRecords() -> [ProjectRecord] {
+        let descriptor = FetchDescriptor<ProjectRecord>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
+        return (try? context.fetch(descriptor)) ?? []
+    }
+
+    private func record(id: UUID) -> ProjectRecord? {
+        return allRecords().first { $0.id == id }
+    }
+
+    /// Every project, newest first. Empty drafts are included; the Library filters them out.
+    func summaries() -> [ProjectSummary] {
+        return allRecords().map { summary(of: $0) }
+    }
+
+    /// Drafts with at least one clip, or finished projects; newest first.
+    func libraryItems(status: ProjectStatus) -> [ProjectSummary] {
+        return summaries().filter { item in
+            item.status == status && (status == .finished || item.segmentCount > 0)
+        }
+    }
+
+    func summary(of record: ProjectRecord) -> ProjectSummary {
+        let folder = ProjectStore.folderURL(documentsURL: documentsURL, projectId: record.id)
+        let status = ProjectStatus(rawValue: record.status) ?? .draft
+        let exportExists = FileManager.default.fileExists(atPath: folder.appendingPathComponent(ProjectFiles.exportFileName).path)
+        let raw = rawClipBytes(in: folder)
+        let infos = record.segments.map { $0.info }
+        let duration = status == .finished ? record.durationMs : ExportPlan.totalMs(for: infos)
+        let size = status == .finished ? record.sizeBytes : ProjectStore.directorySize(folder)
+        let canClean = CleanupPolicy.canRemoveRawClips(status: status, exportExists: exportExists)
+        return ProjectSummary(id: record.id,
+                              title: record.title,
+                              createdAt: record.createdAt,
+                              status: status,
+                              durationMs: duration,
+                              sizeBytes: size,
+                              savedToPhotos: record.savedToPhotos,
+                              segmentCount: record.segments.count,
+                              exportExists: exportExists,
+                              rawClipsKept: raw.count > 0,
+                              firstSegmentFile: infos.sorted { $0.order < $1.order }.first?.fileName,
+                              reclaimableBytes: canClean ? raw.bytes : 0)
+    }
+
+    /// Segments of any project, in order.
+    func segments(ofProject id: UUID) -> [SegmentInfo] {
+        guard let target = record(id: id) else { return [] }
+        return target.segments.sorted { $0.order < $1.order }.map { $0.info }
+    }
+
+    func folderURL(projectId: UUID) -> URL {
+        return ProjectStore.folderURL(documentsURL: documentsURL, projectId: projectId)
+    }
+
+    func exportURL(projectId: UUID) -> URL {
+        return folderURL(projectId: projectId).appendingPathComponent(ProjectFiles.exportFileName)
+    }
+
+    /// Makes another project current. Returns false if it does not exist. An empty draft that
+    /// was current is deleted so switching never litters the Library with blank drafts.
+    @discardableResult
+    func openProject(id: UUID) -> Bool {
+        guard let target = record(id: id) else { return false }
+        if target.id == project.id { return true }
+        let previous = project
+        project = target
+        if previous.status == ProjectStatus.draft.rawValue && previous.segments.isEmpty {
+            removeProject(previous)
+        }
+        ensureFolder()
+        return true
+    }
+
+    /// Makes a fresh draft current. An empty current draft is reused instead of piling up blanks.
+    func startNewDraft() {
+        if project.status == ProjectStatus.draft.rawValue && project.segments.isEmpty { return }
         project = ProjectStore.makeDraft(in: context)
         ensureFolder()
+    }
+
+    /// Marks the current project finished with its export.
+    func markFinished(exportFile: String, durationMs: Int, sizeBytes: Int64) {
+        project.status = ProjectStatus.finished.rawValue
+        project.exportPath = exportFile
+        project.durationMs = durationMs
+        project.sizeBytes = sizeBytes
+        save()
+    }
+
+    /// Records that a project's export is in Photos (the current project when `projectId` is nil).
+    func setSavedToPhotos(_ saved: Bool, projectId: UUID? = nil) {
+        let target: ProjectRecord
+        if let projectId = projectId {
+            guard let found = record(id: projectId) else { return }
+            target = found
+        } else {
+            target = project
+        }
+        target.savedToPhotos = saved
+        save()
+    }
+
+    /// Renames a project; the title is trimmed and may not be empty.
+    @discardableResult
+    func rename(projectId: UUID, to title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let target = record(id: projectId) else { return false }
+        target.title = trimmed
+        save()
+        return true
+    }
+
+    /// Deletes a project's rows and folder. Deleting the current project starts a fresh draft.
+    func deleteProject(id: UUID) {
+        guard let target = record(id: id) else { return }
+        let wasCurrent = target.id == project.id
+        removeProject(target)
+        if wasCurrent {
+            project = ProjectStore.makeDraft(in: context)
+            ensureFolder()
+        }
+    }
+
+    private func removeProject(_ target: ProjectRecord) {
+        let folder = ProjectStore.folderURL(documentsURL: documentsURL, projectId: target.id)
+        context.delete(target)
+        save()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    /// Total bytes in one project's folder.
+    func folderSize(projectId: UUID) -> Int64 {
+        return ProjectStore.directorySize(folderURL(projectId: projectId))
+    }
+
+    /// Total bytes in Documents/projects.
+    func totalSize() -> Int64 {
+        let root = documentsURL.appendingPathComponent(ProjectFiles.projectsFolderName, isDirectory: true)
+        return ProjectStore.directorySize(root)
+    }
+
+    /// Sum of the finished projects' raw clips that cleanup may remove.
+    func reclaimableBytes() -> Int64 {
+        return summaries().reduce(0) { $0 + $1.reclaimableBytes }
+    }
+
+    /// Removes the raw clips (seg_* files, their thumbnails and segment rows) of one finished
+    /// project, keeping export.mp4 and thumb.jpg. Refused (returns 0) unless CleanupPolicy allows.
+    @discardableResult
+    func removeRawClips(projectId: UUID) -> Int64 {
+        guard let target = record(id: projectId) else { return 0 }
+        let folder = ProjectStore.folderURL(documentsURL: documentsURL, projectId: projectId)
+        let status = ProjectStatus(rawValue: target.status) ?? .draft
+        let exportExists = FileManager.default.fileExists(atPath: folder.appendingPathComponent(ProjectFiles.exportFileName).path)
+        guard CleanupPolicy.canRemoveRawClips(status: status, exportExists: exportExists) else { return 0 }
+        var freed: Int64 = 0
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where ProjectStore.isRawClipOrCache(name) {
+            let url = folder.appendingPathComponent(name)
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            do {
+                try FileManager.default.removeItem(at: url)
+                if ProjectFiles.segmentIndex(fromFileName: name) != nil {
+                    freed += Int64(size)
+                }
+            } catch {
+                continue
+            }
+        }
+        for row in Array(target.segments) {
+            context.delete(row)
+        }
+        save()
+        return freed
+    }
+
+    /// Removes the cached thumbnails of one segment file (after a delete or undo).
+    func removeThumbnailCaches(forSegmentFile fileName: String) {
+        let stem = (fileName as NSString).deletingPathExtension
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: projectURL.path)) ?? []
+        for name in names where name.hasPrefix("thumb_\(stem).") || name.hasPrefix("film_\(stem)_") {
+            try? FileManager.default.removeItem(at: projectURL.appendingPathComponent(name))
+        }
+    }
+
+    private func rawClipBytes(in folder: URL) -> (count: Int, bytes: Int64) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        var count = 0
+        var bytes: Int64 = 0
+        for name in names where ProjectFiles.segmentIndex(fromFileName: name) != nil {
+            count += 1
+            let size = (try? folder.appendingPathComponent(name).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            bytes += Int64(size)
+        }
+        return (count, bytes)
+    }
+
+    private static func isRawClipOrCache(_ name: String) -> Bool {
+        return ProjectFiles.segmentIndex(fromFileName: name) != nil
+            || name.hasPrefix("thumb_seg_") || name.hasPrefix("film_seg_")
+    }
+
+    private static func directorySize(_ url: URL) -> Int64 {
+        guard let walker = FileManager.default.enumerator(at: url,
+                                                          includingPropertiesForKeys: [.fileSizeKey],
+                                                          options: []) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in walker {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total
     }
 
     // MARK: Reconcile
@@ -126,7 +372,7 @@ final class ProjectStore {
     }
 
     private static func makeDraft(in context: ModelContext) -> ProjectRecord {
-        let record = ProjectRecord()
+        let record = ProjectRecord(title: defaultTitle())
         context.insert(record)
         try? context.save()
         return record
