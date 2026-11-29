@@ -103,6 +103,9 @@ one transform, which is always true on device (D27); export is unchanged.
   issuer, team or certificate ID, no name or email. The provisioning profile's UUID was printed in
   every step's env header (it is also inside every TestFlight build, so low risk); `release.yml`
   now masks it.
+- Build 4 (external mics, light presets, clip jump) uploaded by release run 46224548437. Log scan: no IDs,
+  name or email; the profile UUID is now masked (0 hits); only the profile name ("Grand Blade App Store" + a
+  date, no personal data) appears.
 
 ## Device results, build 2 (2026-11-28)
 
